@@ -6,5 +6,8 @@ __pycache__/
 .DS_Store
 .vscode/
 .idea/
-# Local logs and screenshots
+# Local logs, and the copies of test records taken before they are deleted
 *.log
+backups/
+# Local state of coding assistants
+.isaac/

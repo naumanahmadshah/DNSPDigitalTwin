@@ -1,4 +1,5 @@
 """Routes for asset photos (the field app sends them; Asset management reviews them). Mounted by main.py with app.include_router(routes_assets.router). Specific paths come before the {asset_id} wildcard."""
+import core
 from fastapi import APIRouter, Body, Request
 from fastapi.responses import Response
 
@@ -8,7 +9,7 @@ router = APIRouter()
 
 
 def _actor(req: Request):
-    return req.headers.get("x-forwarded-email") or req.headers.get("x-forwarded-preferred-username") or "field"
+    return core.who(req, "field")
 
 
 @router.get("/api/assets/search")

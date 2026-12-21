@@ -108,7 +108,9 @@ async function regionDrawer(rg) {
 // a feeder's bays, most urgent first; back returns to the region's feeders
 async function feederDrawer(fd, back) {
   drawer(h("div", { class: "veg-crumb" }, h("button", { class: "btn small", type: "button", onclick: back.go }, back.label)),
-    h("h2", {}, fd.feeder_id), h("p", { class: "muted" }, "Reading the feeder's bays."));
+    h("h2", {}, fd.feeder_id), h("div", { class: "row" }, h("a", { class: "btn small", href: `#/zoom/feeder/${encodeURIComponent(fd.feeder_id)}?mode=vegetation`,
+      title: "The feeder's vegetation, then the zone, the region and the national easements as the view widens" }, "Vegetation zoom out")),
+    h("p", { class: "muted" }, "Reading the feeder's bays."));
   const rows = (await api(`/api/vegetation/feeder/${encodeURIComponent(fd.feeder_id)}/spans`)).spans;
   const order = { high_risk: 1, cut_required: 2, planned: 3, no_action: 4 };
   const worst = [...rows].sort((a, b) => (order[a.risk_tier] || 5) - (order[b.risk_tier] || 5) || a.clearance_m - b.clearance_m);
@@ -138,7 +140,9 @@ async function riskCards(body) {
   const d = await api("/api/vegetation/risk?limit=200");
   const mapEl = h("div", { class: "veg-map" });
   body.append(card("Bays on the map", "Each dot is a bay. Colour shows its risk tier. Select a bay for its detail.", mapEl,
-    h("div", { class: "veg-legend" }, chip("High risk", "veg-high_risk"), chip("Cut required", "veg-cut_required"), chip("Planned", "veg-planned"))));
+    h("div", { class: "veg-legend" }, chip("High risk", "veg-high_risk"), chip("Cut required", "veg-cut_required"), chip("Planned", "veg-planned"),
+      h("a", { class: "btn small", href: "#/zoom/network/all?mode=vegetation", style: "margin-left:auto",
+        title: "The vegetation needed across the whole network and out to the transmission easements, coloured as the view widens" }, "Zoom out: vegetation needed"))));
   const pts = d.bays.filter((b) => b.lat && b.lon);
   const center = pts.length ? [pts.reduce((a, b) => a + b.lat, 0) / pts.length, pts.reduce((a, b) => a + b.lon, 0) / pts.length] : undefined;
   const m = mapIn(mapEl, center || [-33.65, 150.85], 9);

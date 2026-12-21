@@ -82,10 +82,35 @@ const TEXT = {
   "#/assets/search": { title: "Asset management: search", what: "One search across the asset register, the premises and the crews. Exact matches are listed first, and a result opens its record.",
     uses: { uc: "gld_asset and gld_nmi, synced from gold; the crews from gld_crew.", sync: "gld_asset and gld_nmi synced into the serving schema.",
       lakebase: "serving.gld_asset and serving.gld_nmi, searched with ILIKE.", api: "GET /api/search, then the drawer endpoints (/api/asset/{id} and /api/rm/crew/{id})." } },
-  "#/scene": { title: "Site view", what: "A 3D view of the site built to scale from the twin, with the lineworker who walks to an asset and explains it.",
-    uses: { uc: "The network marts for the site, its assets and their state.", lakebase: "The served marts in Lakebase.", api: "GET /api/scene/{kind}/{id} for the site; POST /api/scene/speech for what the lineworker says.",
-      ai: "The fast model writes the lineworker's lines from the asset's facts." } },
+  "#/assets/fusion": { title: "Asset management: data fusion", what: "How every engineering record (laboratory, thermography, safety, finance, protection, studies, pictures, documents, drawings and P&IDs) was linked to the equipment it is about, and the review queue for what the agents were unsure of.",
+    uses: { sources: "SAP PM and FI-AA, ProjectWise, Smart P&ID (DEXPI), ADMS, IEC 61850 configuration, LIMS, thermal camera and drone exports, the HSE system, protection settings, PowerFactory and the property register, each landed in its own shape on the landing volume.",
+      lakeflow: "Bronze and silver for every source (pipelines/engineering.py); gold joins the fusion's links back to the records.", uc: "fus_link, fus_case, fus_run, fus_designation and fus_drawing_check, and the gld_eng_* marts.",
+      sync: "gld_eng_fusion_summary, gld_eng_fusion_case and gld_eng_drawing_check.", lakebase: "The synced marts, and atlas.fusion_decision for each reviewer's decision.",
+      api: "GET /api/fusion/summary, /api/fusion/cases and /api/fusion/drawing-checks; POST /api/fusion/cases/{id} to decide, .../fuse to ask the agent again.",
+      jobs: "The fusion job (keys, rules, then the agents) after each rebuild; the parse task reads every drawing with ai_parse_document.",
+      ai: "Two agents on the balanced Foundation Model, each answering in JSON with the equipment, its confidence and why: the drawing agent and the records agent.", cdf: "Reviewers' decisions flow back to the lakehouse (schema lb_atlas)." } },
+  "#/ingestion": { title: "How each source would be ingested", what: "The production path for every source system behind the Asset 360 view. A description only: in the demo each source is generated onto the landing volume.",
+    uses: { sources: "Every engineering and OT source system.", lakeflow: "Lakeflow Connect, Auto Loader, Zerobus and Delta Sharing, as the page describes.", uc: "Volumes for the files, the medallion and the fusion tables." } },
+  "#/scene": { title: "Site view", what: "A 3D view of the site built to scale from the twin, with the lineworker who walks to an asset and explains it. A node of the national grid (another company's substation or a power station) opens here too, built from the grid marts.",
+    uses: { uc: "The network marts for the site, its assets and their state; the grid marts for a node of the national grid.", lakebase: "The served marts in Lakebase.", api: "GET /api/scene/{kind}/{id} for the site; POST /api/scene/speech for what the lineworker says.",
+      ai: "The fast model writes the lineworker's lines from the asset's facts; Merge a P&ID reads the DEXPI export from the volume and places its items on the models.",
+      lakeflow: "The engineering register and the P&ID items (pipelines/engineering.py) for Site 360 and the P&ID merge." } },
 };
+// the Asset 360 window (asset360.js) opens over any screen; its own ? button shows this
+export const A360_BEHIND = { title: "Asset 360", what: "The engineering view of one asset or site, one level at a time, assembled from every source system after fusion: a site's switchyard, a piece of plant's bay and the components around it, drawn from the register; the issued drawings it is on from ProjectWise (single line diagrams with hotspots from their CAD extract, P&IDs with hotspots from their DEXPI items); details (register, pictures, documents, sources); condition (oil laboratory, thermography), work and faults (SAP PM), safety (HSE), the site (property and environment registers), finance (SAP FI-AA) and protection. Each level shows only its own records. Job packages are written by a Foundation Model from the same records; every asset's summary is a button in its drawer.",
+  uses: { sources: "SAP PM and FI-AA, ProjectWise, Smart P&ID, ADMS, IEC 61850, LIMS, thermal and drone exports, HSE, protection settings, PowerFactory, GIS and property registers.",
+    lakeflow: "pipelines/engineering.py: bronze to gold for every source; the fusion job links each record to its equipment.", uc: "gld_eng_equipment, gld_eng_record, gld_eng_document, gld_eng_hotspot, gld_eng_site and the fusion tables; the files on the landing volume.",
+    sync: "The gld_eng_* marts in the serving schema.", lakebase: "The marts, and atlas.asset_brief (the asset summaries), atlas.job_package, atlas.fusion_decision and atlas.pid_merge for what people make and decide.",
+    api: "GET /api/a360/{id} and its panels (diagram, drawings, records, documents); GET /api/doc/{number}/{revision}; GET /api/file streams drawings and pictures from the volume (read only).",
+    ai: "Plan a job: the planning model, answering in JSON that cites the records. The Asset Summary (in every asset's drawer) is the balanced model's.", genie: "Ask Genie opens the engineering Genie space: every engineering mart with the network context (a space holds 50 tables, so it has its own).", cdf: "Briefs, packages and decisions flow back to the lakehouse." } };
+
+// the zoom out (zoom.js), in the 3D and LiDAR views and on its own route; its ? button shows this
+export const ZOOM_BEHIND = { title: "Zoom out", what: "From any asset up through the network that supplies it to the national grid: the street and its feeder, the zone substation and its sub-transmission circuits, the transmission substation and its 132 kV circuits, the bulk supply point where our network meets Transgrid's 330 kV network, the state's 500 and 330 kV grid with its power stations, and the NEM regions joined by their interconnectors. The supply path glows with current flowing towards the asset. The hand-over to and from the 3D and LiDAR views runs through their own haze (it closes in until the view is all haze and the map comes out of it, which also covers that a stylised site and the real map do not match street for street), and picking a hub or site on the map flies down into its 3D view like a drone. The vegetation view colours the same zoom by the share of spans needing cutting: spans close in, H3 cells as the view widens, then the transmission companies' easements. The national grid is modelled from public information (the AEMO Integrated System Plan, the transmission companies' planning reports, Geoscience Australia's layers): names, voltages and topology follow the real networks; locations are approximate and capacities indicative.",
+  uses: { sources: "Geoscience Australia style national electricity infrastructure layers (substations, lines, power stations, GeoJSON), AEMO's regions and interconnectors (MMS ids), our transmission connection point register (TNI, loss factor, agreed maximum demand) and each transmission company's easement vegetation survey, all on the landing volume.",
+    lakeflow: "pipelines/grid.py: bronze to gold for the grid sources (lines resolved to their end substations by name); pipelines/vegetation.py rolls the bays up on H3 cells at four resolutions (h3_longlatash3).", uc: "gld_grid_node, gld_grid_line, gld_grid_region, gld_grid_interconnector, gld_grid_connection, gld_grid_easement_veg, gld_veg_hex.",
+    sync: "The grid marts and gld_veg_hex in the serving schema.", lakebase: "The synced marts, with the network's own (feeders, sub-transmission, transmission, bulk supply).",
+    api: "GET /api/grid/context/{kind}/{id} (one asset's supply path, levels and captions); GET /api/grid/backbone, /api/grid/network and /api/grid/vegetation (the layers).",
+    genie: "The engineering Genie space holds the grid marts: ask which interconnectors join New South Wales, or where our bulk supply points connect." } };
 
 let extra = { hash: null, info: null };
 export function setBehind(info) { extra = { hash: location.hash, info }; }   // what the screen shows now; cleared by the next route
@@ -107,9 +132,11 @@ function requests() {
 }
 
 let panel = null, pinned = false, hideT = 0;
+let fixed = null;   // an entry to show instead of the route's (the Asset 360 window)
+export function showBehind(btn, entry) { fixed = entry; pinned = true; show(btn); fixed = null; }
 function show(btn) {
   clearTimeout(hideT);
-  const t = current(), uses = t.uses || {}, note = extra.info && extra.hash === location.hash ? extra.info : null;
+  const t = fixed || current(), uses = t.uses || {}, note = !fixed && extra.info && extra.hash === location.hash ? extra.info : null;
   if (!panel) {
     panel = h("div", { class: "behind-panel", onmouseenter: () => clearTimeout(hideT), onmouseleave: () => { if (!pinned) hideSoon(); } });
     document.body.append(panel);
@@ -124,6 +151,7 @@ function show(btn) {
     note ? h("div", { class: "behind-note" }, h("div", { class: "behind-t" }, note.title), h("p", {}, note.what),
       (note.sources || []).length ? h("div", { class: "behind-src" }, note.sources.map(([k, v]) => h("div", {}, h("b", {}, k), " ", v))) : null,
       note.sql ? h("pre", { class: "behind-sql" }, note.sql) : null) : null,
+    h("p", { class: "behind-more" }, h("a", { href: "#/ingestion" }, "How each source would be ingested in production")),
     h("div", { class: "behind-k behind-k2" }, "Requests from this screen"),
     reqs.length ? h("div", { class: "behind-reqs" }, reqs.map((r) => h("div", {}, h("span", { class: `behind-m ${r.status < 400 ? "" : "bad"}` }, r.method),
       h("span", { class: "behind-p" }, r.path), h("span", { class: "behind-ms" }, `${r.status}, ${r.ms} ms${r.n > 1 ? `, ${r.n} calls` : ""}`))))

@@ -146,6 +146,11 @@ export const chartBox = (cls = "") => h("div", { class: `chart ${cls}` });
 // ---------------- maps (Leaflet over OpenStreetMap)
 export function mapIn(el, center = [-33.65, 150.85], zoom = 9) {
   const m = L.map(el, { zoomControl: true, attributionControl: true, preferCanvas: true }).setView(center, zoom);
+  if (m.keyboard) {   // a press focuses the map without scrolling the page under the pointer (or the click is lost)
+    m.keyboard.disable();
+    m.keyboard._onMouseDown = function () { if (!this._focused) this._map._container.focus({ preventScroll: true }); };
+    m.keyboard.enable();
+  }
   L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 18, attribution: "&copy; OpenStreetMap contributors" }).addTo(m);
   return m;
 }
@@ -174,6 +179,12 @@ export function toast(msg, cls = "") {
   $("#toasts").append(t);
   setTimeout(() => t.remove(), 6500);
 }
+// Escape closes the pop-up on top (not while a field has the focus: Escape there belongs to the field, and closing could lose what was typed)
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape" || e.defaultPrevented || e.target.closest?.("input, textarea, select, [contenteditable]")) return;
+  const top = [...document.querySelectorAll(".modal-bg")].sort((a, b) => (+a.style.zIndex || 0) - (+b.style.zIndex || 0)).pop();
+  if (top) top.remove();
+});
 export function modal(...content) {
   const bg = h("div", { class: "modal-bg", onclick: (e) => { if (e.target === bg) bg.remove(); } }, h("div", { class: "modal" }, ...content.filter((c) => c !== null && c !== undefined)));
   const open = [...document.querySelectorAll(".modal-bg")].length, dz = +$("#drawer")?.style.zIndex || 0;

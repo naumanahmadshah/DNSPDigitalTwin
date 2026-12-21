@@ -3,20 +3,24 @@
 
 It drives the deployed app's /api endpoints (and the /field page) the way the UI does, with a bearer token from the Databricks CLI.
 Every test asserts real behaviour: status codes AND content (non-empty rows, expected keys, numbers in range, and state changes
-visible on a follow-up GET). Tests that change state restore it in a deferred cleanup that runs even when the test fails.
+visible on a follow-up GET). Tests that change state restore it in a deferred cleanup that runs even when the test fails, and what
+cannot be restored that way (the work packages, photos, field reports and fusion decisions a run makes, each marked E2E) is removed from
+the demo when the run ends (POST /api/presenter/purge_tests; --keep-residue leaves it).
 
 Usage:
     python3 tests/e2e.py --app https://<app-url> --profile <databricks-cli-profile> [--only <group>[,<group>]] [--keep-going] [--live]
-                         [--full-planning]
+                         [--full-planning] [--keep-residue]
 
 Groups, in the order they run: meta, situations, network, scene, resources, field, hierarchy, notices, customers, operations,
-fieldreports, assets, planning, vegetation, search, demo.
-The demo group runs last because its reset clears runtime state (raised jobs, stand-downs, overrides, live outages).
-The planning group drafts only the forecast step by default (Opus, about a minute) and deletes its programme at the end. --full-planning
-drafts and accepts the four AI steps and releases two bundles of the works plan, which raises jobs in resource management that the app
-cannot withdraw (see the planning group notes).
-Records the new groups create (notices, planning runs, field reports, photos, vegetation packages) have no delete API: the tests
-restore what they can through the API and report the residue in their notes.
+fieldreports, assets, engineering, grid, planning, vegetation, search, demo.
+The demo group runs last because its reset clears runtime state (raised jobs, stand-downs, overrides, field status, live outages and the
+outbox).
+The planning group drafts only the forecast step by default (about a minute) and deletes its programme at the end. --full-planning
+drafts and accepts the remaining AI steps and releases two bundles of the works plan, which raises jobs in resource management that the
+app cannot withdraw (see the planning group notes).
+The run labels its requests (header X-Atlas-Test-Run), so the app records what it does as the run's own. What a test cannot put back
+through the API (notices, field reports, photos, vegetation packages, fusion decisions, alert history) is removed when the run ends
+(POST /api/presenter/purge_tests, app/testdata.py); --keep-residue leaves it.
 
 Result codes:
     PASS    the assertions held
@@ -49,7 +53,7 @@ except ImportError:   # pragma: no cover - the urllib path is exercised instead
 
 
 GROUP_ORDER = ["meta", "situations", "network", "scene", "resources", "field", "hierarchy", "notices", "customers", "operations",
-               "fieldreports", "assets", "planning", "vegetation", "search", "demo"]
+               "fieldreports", "assets", "engineering", "grid", "planning", "vegetation", "search", "demo"]
 GROUP_TITLES = {
     "meta": "Meta and Command Centre",
     "situations": "Situations and recommendations",
@@ -63,6 +67,8 @@ GROUP_TITLES = {
     "operations": "Operations: restoration, live, learn",
     "fieldreports": "Field status reports",
     "assets": "Asset photos and review",
+    "engineering": "Asset 360: engineering records, drawings, fusion and the P&ID merge",
+    "grid": "Zoom out: from any asset up to the national grid (network and vegetation)",
     "planning": "Plan and invest (AI aided, Opus)",
     "vegetation": "Vegetation management (office and contractor)",
     "search": "Search (Asset management)",
@@ -131,7 +137,8 @@ class Client:
         return json.loads(out.stdout)["access_token"]
 
     def _send(self, method, path, body):
-        headers = {"Authorization": f"Bearer {self.token}", "Accept": "application/json"}
+        # X-Atlas-Test-Run: the app records what this run does as the run's (core.who), so it can be removed when the run ends
+        headers = {"Authorization": f"Bearer {self.token}", "Accept": "application/json", "X-Atlas-Test-Run": STAMP}
         data = None
         if body is not None:
             data = json.dumps(body).encode("utf-8")
@@ -849,6 +856,9 @@ def rec_trip_dispatch(x):
     want(sit_undo(x, sid, rid), 200, "undo adjusted dispatch")
     pos = positions(x, region)
     check(pos[other["crew_id"]].get("job_id") != job_id, f"{other['crew_id']} still on the job after recall")
+    back = rec_by_id(sit_detail(x, sid), rid)
+    check(back["payload"].get("crew_id") != other["crew_id"] and (other.get("crew_name") or "-") not in back["title"],
+          f"undo kept the adjusted crew: {back['title']} {brief(back['payload'], 160)}")
 
     # reject: nothing is sent
     rj = want(sit_decide(x, sid, rid, "reject", reason="E2E reject"), 200, "reject dispatch")
@@ -907,6 +917,8 @@ def rec_trip_notify(x):
     check(p.get("body") == msg and p.get("audience") == "life_support", f"payload after adjust {brief(p, 200)}")
     want(sit_undo(x, sid, rid), 200, "undo adjusted notice")
     check(outbox_total(sit_detail(x, sid)) == before, "adjusted notice not withdrawn on undo")
+    p2 = rec_by_id(sit_detail(x, sid), rid)["payload"]
+    check(not p2.get("body") and p2.get("audience") != "life_support", f"undo kept the adjusted wording or audience: {brief(p2, 200)}")
     x.note(f"adjust to life support queued {t} with the dispatcher's wording")
 
 
@@ -2187,7 +2199,7 @@ def notify_create_from_candidate(x):
     check(n["status_label"] and n["channels"] == ["sms", "email"], f"status label {n['status_label']!r}, channels {n['channels']}")
     check(d["ai"]["status"] in ("running", "done", "failed"), f"drafting status {d['ai']}")
     x.S["notice_id"] = n["notice_id"]
-    x.note(f"created {n['notice_id']} from {cid}; residue: notice, exclusions and audit rows (no delete API)")
+    x.note(f"created {n['notice_id']} from {cid}; removed with its messages and exclusions when the run ends")
 
 
 @test("notices")
@@ -2985,6 +2997,186 @@ def veg_cleanup_second_cycle(x):
 
 
 # ============================================================================ search (Asset management, Search tab)
+# ============================================================================ engineering (Asset 360)
+@test("engineering")
+def a360_transformer(x):
+    """Asset 360 of a zone transformer: its site, components (tap changer, bushings), panels with counts, insights, and records from LIMS
+    (linked by serial number or rule) and SAP PM. Its diagram is its own bay (what feeds it, the transformer, what it feeds) with its
+    components around it, not the site's switchyard again; its drawings are its own P&ID first, then the fire protection P&ID its bund is on
+    and the site's single line diagram, each named for the picker; the site's diagram is the switchyard."""
+    s = want(x.c.get("/api/a360/ZS-KNV-TX1"), 200, "a360 transformer")
+    check(s["equipment"]["eq_class"] == "TRANSFORMER" and s["site"]["site_id"] == "ZS-KNV", f"not the KNV transformer: {brief(s['equipment'])}")
+    check(s["level"] == "equipment" and s["default_panel"] == "diagram", f"level {s.get('level')}, opens on {s.get('default_panel')}")
+    kids = {k["equipment_id"] for k in s["children"]}
+    check({"ZS-KNV-TX1-OLTC", "ZS-KNV-TX1-BSH-HV", "ZS-KNV-TX1-DGA"} <= kids, f"components missing: {sorted(kids)[:8]}")
+    panels = {p["key"]: p for p in s["panels"]}
+    check(panels["condition"]["count"] and panels["work"]["count"], f"condition or work panel empty: {brief(panels)}")
+    check(s["details"]["documents"] > 0 and s["details"]["sources"] > 0, f"details counts: {s.get('details')}")
+    oil = want(x.c.get("/api/a360/ZS-KNV-TX1/records?types=oil_sample"), 200, "oil records")["records"]
+    check(len(oil) >= 3 and all(r["link_method"] in ("key", "rule", "agent", "manual") for r in oil), f"oil samples: {len(oil)}")
+    check(any("Gassing" in i["text"] or "gas" in i["text"].lower() for i in s["insights"]), f"no gassing insight: {brief(s['insights'])}")
+    d = want(x.c.get("/api/a360/ZS-KNV-TX1/diagram"), 200, "bay diagram")
+    nodes = [n["equipment_id"] for n in (d.get("bay") or {}).get("nodes") or []]
+    check(d["kind"] == "bay" and d["bay"]["type"] == "series" and "ZS-KNV-TX1" in nodes and len(nodes) >= 2 and d["focus"] == "ZS-KNV-TX1",
+          f"the transformer's diagram is not its bay: {brief(d)}")
+    check(d["bay"].get("frm") and d["bay"].get("to"), f"the bay has no ends: {brief(d['bay'])}")
+    check({"ZS-KNV-TX1-OLTC", "ZS-KNV-TX1-BSH-HV", "ZS-KNV-TX1-DGA"} <= {k["equipment_id"] for k in d["components"]},
+          "the components are not drawn around the transformer")
+    dw = want(x.c.get("/api/a360/ZS-KNV-TX1/drawings"), 200, "drawings")["drawings"]
+    nums = [w["current"]["document_number"] for w in dw]
+    check(nums[:1] == ["DN-PID-ZS-KNV-TX1"] and {"DN-PID-ZS-KNV-FIRE", "DN-SLD-ZS-KNV"} <= set(nums), f"drawings: {nums}")
+    labels = {w["current"]["document_number"]: w["label"] for w in dw}
+    check(labels["DN-PID-ZS-KNV-TX1"] == "T1 cooling and oil system" and labels["DN-SLD-ZS-KNV"] == "Single line diagram", f"labels: {labels}")
+    site = want(x.c.get("/api/a360/ZS-KNV/diagram"), 200, "site diagram")
+    check(site["kind"] == "zone_substation" and len(site["equipment"]) >= 10 and site["drawing"]["current"]["document_number"] == "DN-SLD-ZS-KNV",
+          f"site diagram: {brief(site)}")
+    x.S["sld_rev"] = site["drawing"]["current"]["revision"]
+
+
+@test("engineering")
+def a360_levels(x):
+    """Each level shows only what is its own. The site opens on its switchyard with the site panel; the transformer's tap changer (a
+    component) opens on its details, with no diagram, site or job panel from the levels above, counts of its own records only (fewer than
+    the transformer's), breadcrumbs up through the transformer to the site, and the P&ID it is an item of as its drawing, where it is a
+    hotspot. A feeder device's breadcrumb is its feeder, whose breaker draws the feeder it protects below its bay."""
+    st = want(x.c.get("/api/a360/ZS-KNV"), 200, "a360 site")
+    keys = [p["key"] for p in st["panels"] if p["available"]]
+    check(st["level"] == "site" and st["default_panel"] == "diagram" and {"diagram", "site", "details"} <= set(keys) and "job" not in keys,
+          f"site level: {st.get('level')}, panels {keys}")
+    tx = want(x.c.get("/api/a360/ZS-KNV-TX1"), 200, "a360 transformer")
+    c = want(x.c.get("/api/a360/ZS-KNV-TX1-OLTC"), 200, "a360 component")
+    keys = [p["key"] for p in c["panels"] if p["available"]]
+    check(c["level"] == "component" and c["default_panel"] == "details" and keys[:1] == ["details"], f"component: {c.get('level')}, {c.get('default_panel')}, {keys}")
+    check(not {"diagram", "site", "job"} & set(keys), f"the component carries panels from the level above: {keys}")
+    check(sum(c["counts"].values()) < sum(tx["counts"].values()), f"the component's counts are not its own: {sum(c['counts'].values())} of {sum(tx['counts'].values())}")
+    check([k["equipment_id"] for k in c["chain"]] == ["ZS-KNV-TX1"] and c["site"]["site_id"] == "ZS-KNV", f"breadcrumbs: {brief(c['chain'])}")
+    check(want(x.c.get("/api/a360/ZS-KNV-TX1-OLTC/diagram"), 200, "component diagram")["kind"] == "none", "a component has a diagram of its own")
+    dw = want(x.c.get("/api/a360/ZS-KNV-TX1-OLTC/drawings"), 200, "component drawings")["drawings"]
+    check(dw and dw[0]["current"]["document_number"] == "DN-PID-ZS-KNV-TX1", f"component drawings: {[w['current']['document_number'] for w in dw]}")
+    doc = want(x.c.get(f"/api/doc/DN-PID-ZS-KNV-TX1/{dw[0]['current']['revision']}"), 200, "P&ID")
+    hs = [h for h in doc["hotspots"] if h["equipment_id"] == "ZS-KNV-TX1-OLTC"]
+    check(hs and all(0 <= h["x0"] < h["x1"] <= 1 and 0 <= h["y0"] < h["y1"] <= 1 for h in hs), f"the tap changer is not a hotspot on its P&ID: {brief(hs)}")
+    r = want(x.c.get("/api/a360/KNV-F01-R01"), 200, "a360 recloser")
+    check([k["name"] for k in r["chain"]] == ["Feeder KNV-F01"] and r["chain"][0]["equipment_id"] == "KNV-F01-CB01", f"recloser breadcrumbs: {brief(r['chain'])}")
+    fb = want(x.c.get("/api/a360/KNV-F01-CB01/diagram"), 200, "feeder breaker diagram")
+    check(fb["kind"] == "bay" and any(v["device_id"] == "KNV-F01-R01" for v in (fb.get("feeder") or {}).get("devices") or []),
+          f"the feeder breaker (the feeder's breadcrumb) does not draw the feeder it protects: {brief(fb)}")
+    f = want(x.c.get("/api/a360/ZS-KNV-FIRE/drawings"), 200, "fire system drawings")["drawings"]
+    check([w["current"]["document_number"] for w in f][:1] == ["DN-PID-ZS-KNV-FIRE"], f"the fire system's P&ID: {[w['current']['document_number'] for w in f]}")
+
+
+@test("engineering")
+def a360_recloser_story(x):
+    """The showcase recloser RC-101 (KNV-F01-R01): a thermal finding getting hotter, the arc flash incident of 2022 (SR-2022-0134), a
+    replacement call due, a feeder diagram in trunk order; its thermal images stream from the volume as JPEG."""
+    s = want(x.c.get("/api/a360/KNV-F01-R01"), 200, "a360 recloser")
+    check(s["equipment"]["designation"] == "RC-101", f"designation: {s['equipment'].get('designation')}")
+    texts = " ".join(i["text"] for i in s["insights"])
+    check("hotter" in texts.lower() and "SR-2022-0134" in texts, f"insights miss the story: {texts[:300]}")
+    th = want(x.c.get("/api/a360/KNV-F01-R01/records?types=thermal_finding"), 200, "thermal")["records"]
+    check(len(th) >= 4 and th[0]["file"].startswith("inspection/thermography/"), f"thermal findings: {len(th)}")
+    r = x.c.get(f"/api/file?path={q(th[0]['file'])}")
+    check(r.status == 200 and r.raw[:3] == b"\xff\xd8\xff", f"the infrared image did not stream as JPEG: HTTP {r.status}")
+    d = want(x.c.get("/api/a360/KNV-F01-R01/diagram"), 200, "feeder diagram")
+    check(d["kind"] == "feeder" and any(v["device_id"] == "KNV-F01-R01" for v in d["devices"]), "the recloser is not on its feeder diagram")
+    iso = want(x.c.get("/api/a360/KNV-F01-R01/isolation"), 200, "isolation")["points"]
+    check(iso and all(p["equipment_id"] for p in iso), f"no isolation points: {iso}")
+
+
+@test("engineering")
+def drawing_hotspots_and_checks(x):
+    """The site's issued single line diagram: the rendition streams as PNG, every CAD block with an equipment number is a hotspot with its
+    box inside the picture; the drafting checks across drawings name a tag and a finding."""
+    rev = x.S.get("sld_rev") or "C"
+    d = want(x.c.get(f"/api/doc/DN-SLD-ZS-KNV/{rev}"), 200, "drawing")
+    hs = [h for h in d["hotspots"] if h["equipment_id"]]
+    check(len(hs) >= 10 and all(0 <= h["x0"] < h["x1"] <= 1 and 0 <= h["y0"] < h["y1"] <= 1 for h in hs), f"hotspots: {len(hs)}")
+    r = x.c.get(f"/api/file?path={q(d['document']['rendition'])}")
+    check(r.status == 200 and r.raw[:4] == b"\x89PNG", f"rendition: HTTP {r.status}")
+    bad = x.c.get("/api/file?path=" + q("../../etc/passwd"))
+    check(bad.status == 400, f"a path outside the document folders was served: HTTP {bad.status}")
+    ck = want(x.c.get("/api/fusion/drawing-checks"), 200, "drawing checks")["checks"]
+    check(ck and all(c["tag"] and c["check_label"] for c in ck), f"drawing checks: {len(ck)}")
+
+
+@test("engineering")
+def fusion_summary_and_review(x):
+    """The fusion summary: every source has records, most linked by key or rule, the ground truth confirms them; a review case can be
+    accepted (or relinked) and the decision shows on the asset's records, then is undone by relinking back (reject)."""
+    s = want(x.c.get("/api/fusion/summary"), 200, "fusion summary")["sources"]
+    by = {r["source"]: r for r in s}
+    for k in ("lims", "thermal", "finance", "protection", "document"):
+        check(k in by and by[k]["records"] > 0, f"no fusion rows for {k}")
+    lims = by["lims"]
+    check(lims["checked"] and lims["correct"] / lims["checked"] > 0.97, f"LIMS links confirmed {lims['correct']}/{lims['checked']}")
+    cases = want(x.c.get("/api/fusion/cases"), 200, "cases")["cases"]
+    again = want(x.c.get("/api/fusion/cases"), 200, "cases, read again from the cache")["cases"]
+    check(len(again) == len(cases), f"the queue read twice gave {len(cases)} then {len(again)} cases")
+    if not cases:
+        raise Info("the review queue is empty (every agent answer was confident)")
+    c = next((c for c in cases if c["candidates"]), None)
+    check(c is not None, "no case has candidates")
+    target = c["proposed_equipment_id"] or c["candidates"][0]["id"]
+    want(x.c.post(f"/api/fusion/cases/{q(c['case_id'])}", {"decision": "relink", "equipment_id": target, "note": "e2e"}), 200, "relink")
+    x.defer(lambda: want(x.c.post(f"/api/fusion/cases/{q(c['case_id'])}", {"decision": "reject", "note": "e2e undo"}), 200, "undo"), "reject the test decision")
+    recs = want(x.c.get(f"/api/a360/{q(target)}/records"), 200, "records after the decision")["records"]
+    check(any(r["record_id"] == c["record_id"] for r in recs), f"the relinked record {c['record_id']} does not show on {target}")
+
+
+@test("engineering")
+def pid_merge(x):
+    """Merge a transformer's P&ID onto its 3D model: the DEXPI file is read from the volume, most items merge, valves and the third fan
+    group do not; placing an open item by hand moves it to placed."""
+    pids = want(x.c.get("/api/pid/for/ZS-KNV"), 200, "P&IDs")["pids"]
+    tx = next((p for p in pids if p["document_number"] == "DN-PID-ZS-KNV-TX1"), None)
+    check(tx and any(p["document_number"].endswith("-FIRE") for p in pids), f"P&IDs for KNV: {[p['document_number'] for p in pids]}")
+    m = want(x.c.post("/api/pid/merge", {"document_number": tx["document_number"], "revision": tx["revision"], "equipment_id": "ZS-KNV-TX1", "scene": "zone/ZS-KNV"}),
+             200, "merge")
+    check(m["merged"] >= 8 and m["open"] >= 3, f"merged {m['merged']}, open {m['open']}")
+    open_ = [i for i in m["items"] if i["status"] == "open"]
+    check(any(i["tag"].startswith("V-") for i in open_), "no valve was left for a hand")
+    it = open_[0]
+    m2 = want(x.c.post(f"/api/pid/merge/{m['merge_id']}/item", {"tag": it["tag"], "status": "placed", "frame": "model", "anchor": {"x": 0.4, "y": 0.5, "z": 0.9}}), 200, "place")
+    check(any(i["tag"] == it["tag"] and i["status"] == "placed" for i in m2["items"]) and m2["merged"] == m["merged"] + 1, "the placed item was not saved")
+
+
+@test("engineering")
+def a360_site_and_documents(x):
+    """Site 360 of KNV: address and title from the property register, constraints (including the road occupancy permit), drone and site
+    pictures; the transformer's documents include its P&ID (DEXPI and PDF) and the site's single line diagram."""
+    s = want(x.c.get("/api/a360/ZS-KNV/site"), 200, "site")["site"]
+    check(s["street_address"] and s["lot_plan"] and any("RO-2026-118" in f"{c.get('reference') or ''} {c.get('detail') or ''}" for c in s["constraints"]), f"site: {brief(s)}")
+    docs = want(x.c.get("/api/a360/ZS-KNV-TX1/documents"), 200, "documents")["documents"]
+    nums = {d["document_number"] for d in docs}
+    check({"DN-PID-ZS-KNV-TX1", "DN-SLD-ZS-KNV"} <= nums, f"documents: {sorted(nums)[:10]}")
+
+
+@test("engineering")
+def asset_summary_every_kind(x):
+    """Asset Summary, the drawer's button for every asset: the balanced model writes a short cited summary (two sentences, three points at
+    most, one next step) of a pole (network register only), the
+    recloser RC-101 (network and engineering registers), a switchyard breaker (engineering register only) and a premises (NMI); the second
+    request returns the kept summary; two fresh summaries of a zone transformer in a row both succeed."""
+    first = None
+    for kind, aid in [("pole", "P204517"), ("recloser", "KNV-F01-R01"), ("switchyard breaker", "ZS-KNV-IN1-CB"), ("premises", "4913476228")]:
+        s = want(x.c.post(f"/api/asset/{q(aid)}/summary", {"refresh": True}), 200, f"summary of the {kind}")
+        check(len(s.get("summary") or "") > 40 and s.get("cached") is False, f"{kind}: no summary written: {brief(s)}")
+        # short by design: two sentences, at most three one-line points and one next step
+        words = len(s["summary"].split()) + sum(len(p["text"].split()) for p in s.get("points") or []) + len(((s.get("next_step") or {}).get("text") or "").split())
+        check(len(s["summary"].split()) <= 60 and len(s.get("points") or []) <= 3 and all(len(p["text"].split()) <= 24 for p in s["points"]),
+              f"{kind}: the summary is too long ({len(s['summary'].split())} words, {len(s.get('points') or [])} points)")
+        check(s.get("next_step") and words <= 160, f"{kind}: no next step, or {words} words in all")
+        x.note(f"{kind} {aid}: {s['summary'][:90]}")
+        first = first or aid
+    again = want(x.c.post(f"/api/asset/{q(first)}/summary", {}), 200, "the kept summary")
+    check(again.get("cached") is True and again.get("summary"), f"the second request wrote a new summary: {brief(again)}")
+    for n in (1, 2):   # two fresh summaries of a zone transformer back to back (the second reads the records from the server's read cache)
+        t = want(x.c.post("/api/asset/ZS-KNV-TX1/summary", {"refresh": True}), 200, f"fresh summary {n} of a zone transformer")
+        check(len(t.get("summary") or "") > 40 and t.get("cached") is False, f"fresh summary {n}: {brief(t)}")
+    r = x.c.post("/api/asset/NO-SUCH-ASSET/summary", {})
+    check(r.status == 404, f"an unknown asset gave HTTP {r.status}, expected 404")
+
+
 @test("search")
 def asset_search(x):
     """Search: assets by full and partial ID (the exact match first), customers by NMI and by street, and crews; every row has an ID,
@@ -3075,14 +3267,17 @@ def demo_storm_contractors_materials(x):
 
 @test("demo")
 def demo_reset(x):
-    """Reset demo: the trips close, and the raised jobs, stand-downs, overrides and on-hold jobs are cleared."""
+    """Reset demo: every trip closes except those of the snapshot's outages in progress (seeded again), and the raised jobs, stand-downs,
+    overrides and on-hold jobs are cleared."""
     r = demo(x, "reset")
     check(r.get("ok") is True, f"reset {r}")
-    check(not any(s["type"] == "trip" for s in open_situations(x)), "trips still open after reset")
+    seeded = set(r.get("outages_in_progress") or [])
+    left = [s["situation_id"] for s in open_situations(x) if s["type"] == "trip" and not any(o in s["situation_id"] for o in seeded)]
+    check(not left, f"trips still open after reset that are not the snapshot's outages in progress: {left}")
     check(want(x.c.get("/api/rm/rerostered"), 200, "rerostered")["count"] == 0, "stand-downs survive the reset")
     check(want(x.c.get("/api/rm/overrides"), 200, "overrides")["count"] == 0, "overrides survive the reset")
     check(want(x.c.get("/api/rm/parked?region=BLK"), 200, "parked")["count"] == 0, "on-hold jobs survive the reset in Blacktown")
-    x.note("trips closed; stand-downs, overrides and on-hold jobs cleared")
+    x.note(f"trips closed but the {len(seeded)} snapshot outages in progress; stand-downs, overrides and on-hold jobs cleared")
 
 
 @test("demo")
@@ -3107,6 +3302,180 @@ def demo_live_switch(x):
         time.sleep(5)
     check(phase == "idle", f"the engine did not switch off (phase {phase})")
     x.note(f"run {r.get('run_id')} went live and switched off")
+
+
+# ============================================================================ zoom out: up to the national grid
+NEM = {"QLD1", "NSW1", "VIC1", "SA1", "TAS1"}
+
+
+@test("grid")
+def grid_backbone_complete(x):
+    """The national grid the zoom out ends on: every NEM region and the separate systems; the seven interconnectors in service (QNI,
+    Terranora, VNI, Heywood, Murraylink, Basslink, EnergyConnect) between the right regions; every line's ends are nodes in Australia;
+    our four bulk supply points are the transmission company's substations with their connection points; and through the lines in
+    service each bulk supply point reaches every NEM region, while Western Australia and the Northern Territory stay separate."""
+    g = want(x.c.get("/api/grid/backbone"), 200, "backbone")
+    regions = {r["region_id"] for r in g["regions"]}
+    check(NEM | {"SWIS", "NWIS", "DKIS"} <= regions, f"regions: {sorted(regions)}")
+    ics = {i["interconnector_id"]: i for i in g["interconnectors"] if i["status"] == "Operational"}
+    want_ic = {"NSW1-QLD1": {"NSW1", "QLD1"}, "N-Q-MNSP1": {"NSW1", "QLD1"}, "VIC1-NSW1": {"VIC1", "NSW1"}, "V-SA": {"VIC1", "SA1"},
+               "V-S-MNSP1": {"VIC1", "SA1"}, "T-V-MNSP1": {"TAS1", "VIC1"}, "SA1-NSW1": {"SA1", "NSW1"}}
+    for k, pair in want_ic.items():
+        check(k in ics and {ics[k]["region_from"], ics[k]["region_to"]} == pair and ics[k]["nominal_from_to_mw"] > 0, f"interconnector {k}: {brief(ics.get(k))}")
+    nodes = {n["node_id"]: n for n in g["nodes"]}
+    check(all(-44 < n["lat"] < -10 and 112 < n["lon"] < 154 for n in nodes.values()), "a grid node lies outside Australia")
+    bad = [l["line_id"] for l in g["lines"] if l["from_node"] not in nodes or l["to_node"] not in nodes or len(l["path"]) < 2]
+    check(not bad, f"lines without both ends or a route: {bad[:5]}")
+    ours = [n for n in nodes.values() if n["is_ours"]]
+    check(len(ours) == 4 and all(n["connection_point_id"] and 0.95 < n["mlf"] < 1.05 for n in ours), f"bulk supply points: {brief(ours)}")
+    adj = {}
+    for l in g["lines"]:
+        if l["status"] == "Operational":
+            adj.setdefault(l["from_node"], set()).add(l["to_node"]); adj.setdefault(l["to_node"], set()).add(l["from_node"])
+    for b in ours:
+        check(adj.get(b["node_id"]), f"{b['name']} has no 330 kV line in")
+        seen, todo = {b["node_id"]}, [b["node_id"]]
+        while todo:
+            for y in adj.get(todo.pop(), ()):
+                if y not in seen:
+                    seen.add(y); todo.append(y)
+        reach = {nodes[n]["region_id"] for n in seen}
+        check(NEM <= reach and not reach & {"SWIS", "NWIS", "DKIS", "ASIS", "TCIS"}, f"{b['name']} reaches {sorted(reach)}")
+    x.note(f"{len(nodes)} nodes, {len(g['lines'])} lines, {len(ics)} interconnectors in service")
+
+
+def _area(b):
+    return max(1e-9, (b[1][0] - b[0][0]) * (b[1][1] - b[0][1]))
+
+
+@test("grid")
+def grid_context_every_kind(x):
+    """One asset's way up to the grid, for every kind the zoom out starts from (a premises, a span, a distribution substation, a feeder,
+    a zone substation, a transmission substation, a bulk supply point, the whole network, and a transformer by its id): levels in order
+    from the closest to the national grid, each wider than the one before, with a caption (no empty values); the supply path reaches
+    the 330 kV lines into the bulk supply point; the national level frames Australia."""
+    nmi = "4913476228"
+    p = want(x.c.get(f"/api/grid/context/nmi/{nmi}"), 200, "premises context")
+    span = want(x.c.get("/api/vegetation/map-spans"), 200, "spans")["spans"][0][0]
+    order = ["site", "feeder", "zone", "subtransmission", "transmission", "state", "national"]
+    cases = [("nmi", nmi), ("span", span), ("ds", p["origin"]["ds_id"]), ("feeder", "KNV-F02"), ("zone", "ZS-KNV"), ("ts", "TS-GRS"),
+             ("bsp", "BSP-RNG"), ("network", "all"), ("any", "ZS-KNV-TX1"), ("asset", "P204517")]
+    for kind, eid in cases:
+        c = want(x.c.get(f"/api/grid/context/{kind}/{q(eid)}"), 200, f"context {kind} {eid}")
+        keys = [l["key"] for l in c["levels"]]
+        check(keys == sorted(keys, key=order.index) and keys[-2:] == ["state", "national"], f"{kind} {eid}: levels {keys}")
+        areas = [_area(l["bounds"]) for l in c["levels"]]
+        check(all(b >= a * 2.9 for a, b in zip(areas, areas[1:])), f"{kind} {eid}: a level is narrower than the one below it ({[round(a, 4) for a in areas]})")
+        for l in c["levels"]:
+            for cap in (l["caption"], l["veg_caption"]):
+                check(cap and len(cap) > 25 and not any(w in cap for w in ("None", "null", "nan", "undefined")), f"{kind} {eid} {l['key']}: caption {cap!r}")
+        check(any(s["kind"] == "grid" for s in c["path"]) and c["highlight"]["bsps"], f"{kind} {eid}: the path does not reach the 330 kV network")
+        if kind in ("nmi", "span", "ds", "feeder", "zone"):
+            check(any(s["kind"] == "stx" for s in c["path"]) and any(s["kind"] == "132" for s in c["path"]), f"{kind} {eid}: no sub-transmission or 132 kV on the path")
+    z = want(x.c.get("/api/grid/context/any/ZS-KNV-TX1"), 200, "transformer context")
+    check(z["origin"]["kind"] == "zone" and z["origin"]["id"] == "ZS-KNV", f"a zone transformer starts at its zone: {brief(z['origin'])}")
+    check(x.c.get("/api/grid/context/zone/ZS-NOPE").status == 404, "an unknown zone did not return 404")
+
+
+@test("grid")
+def grid_vegetation_rollup(x):
+    """The vegetation zoom out's figures add up: every H3 resolution holds every surveyed span once, each cell's share needing cutting is
+    its counts' share, the transmission easements' shares are their spans', the scale rises, and each feeder's share matches its bays."""
+    v = want(x.c.get("/api/grid/vegetation"), 200, "vegetation layers")
+    totals = {res: sum(c["bays"] for c in cells) for res, cells in v["hexes"].items()}
+    check(set(totals) == {"5", "6", "7", "8"} and len(set(totals.values())) == 1, f"bays per resolution: {totals}")
+    bays = next(iter(totals.values()))
+    check(bays == sum(f["bays"] for f in v["feeders"]), f"cells hold {bays} bays, the feeders {sum(f['bays'] for f in v['feeders'])}")
+    for c in v["hexes"]["7"]:
+        check(abs(c["need_share"] - (c["high_risk"] + c["cut_required"]) / c["bays"]) < 1e-3 and len(c["ring"]) >= 6, f"cell {c['h3']}: {brief(c)}")
+    check(v["easements"] and all(abs(e["need_share"] - e["spans_needing_work"] / e["spans"]) < 1e-3 for e in v["easements"]), "an easement section's share is off")
+    check(v["scale"] == sorted(v["scale"]) and 0 < v["scale"][0] < v["scale"][-1] < 1, f"scale: {v['scale']}")
+    x.note(f"{bays} spans in {len(v['hexes']['8'])} fine cells; {len(v['easements'])} easement sections")
+
+
+@test("grid")
+def grid_handover_anchors(x):
+    """The 3D and LiDAR views can hand over: each scene says where it is on the ground (its anchor inside its footprint) and what the zoom
+    out starts from; a LiDAR span carries its location."""
+    for kind, eid, zk in [("zone", "ZS-KNV", "zone"), ("transmission", "TS-GRS", "ts"), ("feeder", "KNV-F02", None)]:
+        d = want(x.c.get(f"/api/scene/{kind}/{eid}"), 200, f"scene {kind} {eid}")
+        a, fp = d.get("anchor"), d.get("footprint")
+        check(a and fp and fp[0][0] <= a["lat"] <= fp[1][0] and fp[0][1] <= a["lon"] <= fp[1][1], f"scene {kind} {eid}: anchor {a}, footprint {fp}")
+        check(d.get("zoom", {}).get("kind") == zk if zk else d.get("zoom", {}).get("kind") in ("ds", "span", "feeder"), f"scene {kind} {eid}: zoom {d.get('zoom')}")
+        want(x.c.get(f"/api/grid/context/{d['zoom']['kind']}/{q(d['zoom']['id'])}"), 200, f"the zoom out of scene {kind} {eid}")
+    span = want(x.c.get("/api/vegetation/map-spans"), 200, "spans")["spans"][0][0]
+    l = want(x.c.get(f"/api/vegetation/lidar/{span}"), 200, "lidar")
+    check(l.get("lat") and l.get("lon"), f"the LiDAR span has no location: {brief(l)}")
+
+
+@test("grid")
+def grid_descent_scenes(x):
+    """Every hub and site the zoom out can fly down into has a 3D view: a bulk supply point is drawn as the transmission company's
+    330/132 kV yard (the 330 kV lines in, the 132 kV circuits out to its transmission substations); a distribution substation opens its
+    street, estate or bushfire-prone line centred on it; an unknown one is a 404."""
+    b = want(x.c.get("/api/scene/bsp/BSP-RNG"), 200, "bulk supply point scene")
+    check(b["kind"] == "transmission" and b["bsp_id"] == "BSP-RNG" and b["facts"]["kv"] == 330 and b["circuits"] and all(c["facts"]["kv"] == 132 for c in b["circuits"]),
+          f"bulk supply yard: {brief(b)}")
+    check(b["incoming"] and b["incoming_label"].startswith("330 kV") and b["zoom"] == {"kind": "bsp", "id": "BSP-RNG"} and b["anchor"], f"bulk supply in: {brief(b)}")
+    ctx = want(x.c.get("/api/grid/context/nmi/4913476228"), 200, "premises context")
+    ds = ctx["origin"]["ds_id"]
+    d = want(x.c.get(f"/api/scene/ds/{q(ds)}"), 200, f"scene of {ds}")
+    check(d["kind"] in ("street", "estate", "rural") and d.get("zoom", {}).get("kind") in ("ds", "span", "feeder"), f"distribution substation scene: {brief(d)}")
+    if d["kind"] == "street":
+        check(d["customers"]["ds_id"] == ds, f"the street is not centred on {ds}: {d['customers'].get('ds_id')}")
+    check(x.c.get("/api/scene/bsp/BSP-NOPE").status == 404 and x.c.get("/api/scene/ds/DS-NOPE").status == 404, "an unknown hub did not return 404")
+
+
+@test("grid")
+def grid_node_scenes(x):
+    """Every kind of node of the national grid on the zoom out can be flown down into: a power station of each fuel opens its plant, another
+    company's substation and a converter station their yards, each with its lines and a zoom out that starts from it (site, its connections,
+    the state, the nation). Our own bulk supply points are not grid nodes."""
+    g = want(x.c.get("/api/grid/backbone"), 200, "backbone")
+    picks = {}
+    for n in g["nodes"]:
+        if not n["is_ours"]:
+            picks.setdefault(n["fuel"] if n["kind"] == "power_station" else n["kind"], n)
+    check(len(picks) >= 8, f"only {len(picks)} kinds of grid node: {sorted(picks)}")
+    bad = []
+    for k, n in sorted(picks.items()):
+        r = x.c.get(f"/api/scene/grid/{q(n['node_id'])}")
+        if r.status != 200:
+            bad.append(f"{k} {n['node_id']}: scene HTTP {r.status}"); continue
+        d = r.body
+        if d["kind"] != ("plant" if n["kind"] == "power_station" else "transmission") or not d.get("anchor") or d.get("zoom") != {"kind": "node", "id": n["node_id"]}:
+            bad.append(f"{k} {n['node_id']}: {d['kind']} scene, anchor {bool(d.get('anchor'))}, zoom {d.get('zoom')}")
+        c = x.c.get(f"/api/grid/context/node/{q(n['node_id'])}")
+        keys = [l["key"] for l in c.body["levels"]] if c.status == 200 else c.status
+        if keys != ["site", "transmission", "state", "national"]:
+            bad.append(f"{k} {n['node_id']}: zoom out levels {keys}")
+    check(not bad, "; ".join(bad))
+    ours = next(n for n in g["nodes"] if n["is_ours"])
+    check(x.c.get(f"/api/scene/grid/{q(ours['node_id'])}").status == 404, f"our own {ours['name']} opened as another company's node")
+    x.note(f"{len(picks)} kinds: {', '.join(sorted(picks))}")
+
+
+@test("grid")
+def grid_every_feeder_scene(x):
+    """Every feeder the zoom out (or the site list) can fly down into opens a scene with something to draw, of the kind the site list
+    names: a bushfire-prone line or a street has its run of poles, an estate its kiosks (a feeder in the Ranges that is all cable, such as
+    KNV-F03, is an underground estate, not a line with no poles)."""
+    from concurrent.futures import ThreadPoolExecutor
+    sites = want(x.c.get("/api/scene-sites"), 200, "scene sites")
+    feeders = [(f["feeder_id"], f["scene"]) for z in sites if z.get("kind") == "zone" for f in z["feeders"]]
+    check(len(feeders) >= 60, f"only {len(feeders)} feeders in the site list")
+    kind_of = {"Bushfire-prone line": "rural", "Underground estate": "estate", "Overhead street": "street"}
+    with ThreadPoolExecutor(6) as ex:
+        scenes = list(ex.map(lambda f: (f, x.c.get(f"/api/scene/feeder/{q(f[0])}")), feeders))
+    bad = []
+    for (fid, label), r in scenes:
+        if r.status != 200:
+            bad.append(f"{fid}: HTTP {r.status}"); continue
+        d = r.body
+        empty = len(d.get("poles") or []) < 2 if d["kind"] in ("rural", "street") else not d.get("kiosks") if d["kind"] == "estate" else True
+        if empty or d["kind"] != kind_of.get(label) or not d.get("anchor"):
+            bad.append(f"{fid}: {d['kind']} scene (site list says {label}), {len(d.get('poles') or [])} poles, {len(d.get('kiosks') or [])} kiosks, anchor {bool(d.get('anchor'))}")
+    check(not bad, f"{len(bad)} of {len(feeders)} feeders open a scene with nothing to draw or of the wrong kind: {'; '.join(bad[:6])}")
 
 
 # ============================================================================ runner
@@ -3144,9 +3513,10 @@ def main(argv=None):
     ap.add_argument("--profile", required=True, help="Databricks CLI profile for the workspace (used for the bearer token)")
     ap.add_argument("--only", default="", help="comma-separated groups to run: " + ", ".join(GROUP_ORDER))
     ap.add_argument("--keep-going", action="store_true", help="continue after a failure instead of stopping")
+    ap.add_argument("--keep-residue", action="store_true", help="leave what the run wrote in the demo (normally removed at the end)")
     ap.add_argument("--live", action="store_true", help="also switch live data ingestion on and off (starts the live engine)")
     ap.add_argument("--full-planning", action="store_true",
-                    help="planning: draft and accept all six steps and release the works plan (raises jobs that cannot be withdrawn through the API)")
+                    help="planning: draft and accept the remaining steps and release two bundles of the works plan (raises jobs that cannot be withdrawn through the API)")
     ap.add_argument("-v", "--verbose", action="store_true", help="print every note as it is recorded")
     args = ap.parse_args(argv)
 
@@ -3186,6 +3556,11 @@ def main(argv=None):
             print("\nStopped at the first failure (use --keep-going to continue).")
             break
 
+    # what the run left in the live demo (work packages, photos, field reports, fusion decisions, reasons on alerts; each carries the
+    # suite's marker) is removed, so the demo shows only its own data; --keep-residue leaves it, to look at
+    if not args.keep_residue:
+        r = client.post("/api/presenter/purge_tests", {})
+        print(f"\n== Test residue removed from the demo: {r.body.get('removed') if r.ok else f'not removed (HTTP {r.status})'}")
     total = time.time() - t_start
     print("\n== Summary by group")
     print(f"  {'group':<12}{'pass':>6}{'fail':>6}{'known':>7}{'skip':>6}{'info':>6}{'time':>10}")

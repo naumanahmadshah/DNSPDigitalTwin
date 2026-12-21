@@ -13,12 +13,15 @@ import open_outages
 import overdue
 import scene
 import situations
+import testdata
 import views
 from core import pg
 from rm import data as RD, dispatch as RX, field as RF, plan as RP, store
 import routes_assets
 import routes_customers
+import routes_engineering
 import routes_fieldops
+import routes_grid
 import routes_notify
 import routes_planning
 import routes_vegetation
@@ -32,9 +35,10 @@ def _open_outages():
     """The outages in progress at the snapshot, written into the live register and kept anchored to now (open_outages.py)."""
     open_outages.start()
     overdue.start()   # crews sent to emergencies are watched until they report
+    routes_grid.G.warm()   # the zoom out's national grid, network and vegetation layers, built before anyone asks for them
 
 
-for _r in (routes_assets, routes_customers, routes_fieldops, routes_notify, routes_planning, routes_vegetation):
+for _r in (routes_assets, routes_customers, routes_engineering, routes_fieldops, routes_grid, routes_notify, routes_planning, routes_vegetation):
     app.include_router(_r.router)   # each feature keeps its routes beside its logic
 app.mount("/static", StaticFiles(directory=os.path.join(HERE, "static")), name="static")
 @app.middleware("http")
@@ -50,7 +54,7 @@ async def _cache_headers(req, call_next):
 
 
 def actor(req: Request):
-    return req.headers.get("x-forwarded-email") or req.headers.get("x-forwarded-preferred-username") or "presenter"
+    return core.who(req, "presenter")
 
 
 @app.exception_handler(situations.NotFound)
@@ -86,7 +90,8 @@ def favicon():
 
 @app.get("/api/meta")
 def meta():
-    return dict(engine=views.engine_state(), genie=core.genie_link())
+    return dict(engine=views.engine_state(), genie=core.genie_link(),
+                genie_engineering=core.genie_link(f"{core.GENIE_TITLE}: engineering") if core.GENIE_TITLE else None)
 
 
 # ------------------------------------------------------------------ Command Centre and situations
@@ -210,7 +215,8 @@ def scene_sites():
 
 @app.get("/api/scene/{kind}/{eid}")
 def scene_get(kind: str, eid: str):
-    return scene.for_entity(kind, eid)
+    d = scene.for_entity(kind, eid)
+    return d if d else JSONResponse(status_code=404, content=dict(error="not_found", detail=f"No 3D view for {kind} {eid}."))
 
 
 @app.post("/api/scene/speech")
@@ -432,10 +438,23 @@ def f_reassign(req: Request, body: dict = Body(...)):
 
 
 # ------------------------------------------------------------------ demo controls (the top left of the screen)
+@app.post("/api/client/log")
+async def client_log(req: Request):
+    """A note from the browser for the app's log, so a fault seen on one machine can be found: a script error (app.js), or the 3D view
+    saying a guard had to act (scene3d.js: a haze it was left in, a view left paused with no map, a step of a frame that threw), with how
+    the view stood. One line each (line breaks are flattened, so a note cannot pass for another log line)."""
+    try:
+        body = (await req.body())[:2000].decode("utf-8", "replace").replace("\r", " ").replace("\n", " ")
+    except Exception:  # noqa: BLE001 - a log line is best effort
+        body = ""
+    print(f"client: {core.who(req, 'browser')}: {body}", flush=True)
+    return dict(ok=True)
+
+
 @app.post("/api/presenter/{cmd}")
 def presenter(cmd: str, req: Request, body: dict = Body(default={})):
     """go_live starts the time-boxed live run (60 minutes unless asked otherwise); stop_live ends it early; reset puts the demo back to the
-    snapshot's state."""
+    snapshot's state; purge_tests removes what the test suite left in the demo (testdata.py; also part of reset); with dry, it only counts."""
     a = actor(req)
     if cmd == "go_live":
         active = core.live_run()
@@ -471,7 +490,13 @@ def presenter(cmd: str, req: Request, body: dict = Body(default={})):
             pg.q(f"DELETE FROM rm.{t}")
         store.bump("__jobs__")
         pg.q("DELETE FROM atlas.notification_outbox")
-        open_outages.seed()   # back to the snapshot's outages in progress
-        core.audit(a, "reset", "demo", {})
-        return dict(ok=True)
+        open_outages.seed()   # back to the snapshot's outages in progress (their trip alerts open again with them)
+        removed = testdata.purge()   # and nothing the test suite left behind
+        core.audit(a, "reset", "demo", dict(test_rows_removed=removed))
+        return dict(ok=True, outages_in_progress=[r["outage_id"] for r in pg.q("SELECT outage_id FROM atlas.live_outage WHERE status = 'active'")])
+    if cmd == "purge_tests":
+        removed = testdata.purge(dry=bool(body.get("dry")))
+        if not body.get("dry"):
+            core.audit(a, "purge_tests", "demo", dict(removed=removed))
+        return dict(ok=True, dry=bool(body.get("dry")), removed=removed)
     return JSONResponse(status_code=400, content=dict(error="That command is not recognised."))

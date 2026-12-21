@@ -18,6 +18,8 @@ import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { MeshoptDecoder } from "three/addons/libs/meshopt_decoder.module.js";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { api, h, n0, n1, n2, modal, toast } from "./ui.js";
+import { mountZoom, prefetch } from "./zoom.js";
+import { HAZE } from "./fog.js";
 
 const loader = new GLTFLoader(); loader.setMeshoptDecoder(MeshoptDecoder);
 const MODELS = new Map();   // model name -> its loaded scene (shared between views)
@@ -385,9 +387,9 @@ function nearest(S, later, cutAt) {
 const POINT_VS = `attribute vec3 color; attribute float shade; attribute float vis; uniform float size; uniform float scale; varying vec3 vColor; varying float vFog;
 void main() { vColor = color * shade; vec4 mv = modelViewMatrix * vec4(position, 1.0); gl_Position = projectionMatrix * mv;
   gl_PointSize = vis < 0.5 ? 0.0 : max(1.5, size * scale / -mv.z); vFog = clamp((-mv.z - 40.0) / 220.0, 0.0, 0.65); }`;
-const POINT_FS = `varying vec3 vColor; varying float vFog;
+const POINT_FS = `uniform float fogK; uniform vec3 fogCol; varying vec3 vColor; varying float vFog;
 void main() { vec2 q = gl_PointCoord * 2.0 - 1.0; float r = dot(q, q); if (r > 1.0) discard;
-  vec3 c = vColor * (1.05 - 0.35 * r); gl_FragColor = vec4(mix(c, vec3(0.03, 0.07, 0.09), vFog), 1.0); }`;
+  vec3 c = vColor * (1.05 - 0.35 * r); gl_FragColor = vec4(mix(c, fogCol, max(vFog, fogK)), 1.0); }`;   // fogK: the hand-over's fog
 
 function overlay(S, req) {   // the engineering overlays, as one group per kind
   const g = { zone: new THREE.Group(), hot: new THREE.Group(), sway: new THREE.Group(), fall: new THREE.Group() };
@@ -421,17 +423,20 @@ export async function openLidar(spanId, opts = {}) {
   const label = h("div", { class: "ld-label" }), pin = h("div", { class: "ld-pin" }), strip = h("div", { class: "ld-strip" }), title = h("h2", {}), sub = h("span", { class: "muted" });
   const side = h("div", { class: "ld-side" }), prevB = h("button", { class: "btn small", type: "button", onclick: () => step(-1) }, "Previous span");
   const nextB = h("button", { class: "btn small", type: "button", onclick: () => step(1) }, "Next span");
+  const zoomB = h("button", { class: "btn small", type: "button", title: "Zoom out across the feeder, the zone and the network, coloured by the vegetation needed", onclick: () => zoomOut() }, "Zoom out");
+  const zhint = h("div", { class: "ld-zoom-hint" }, "Keep scrolling out to see the vegetation needed around this span");
   const bg = modal(h("div", { class: "ld-head" }, title, sub,
-      h("div", { class: "ld-views" }, prevB, nextB,
+      h("div", { class: "ld-views" }, prevB, nextB, zoomB,
         h("button", { class: "btn small", type: "button", onclick: () => bg.remove() }, "Close"))),
-    h("div", { class: "ld-body" }, h("div", { class: "ld-wrap" }, stage, wait, pin, label), side), strip);
+    h("div", { class: "ld-body", style: "position:relative" }, h("div", { class: "ld-wrap" }, stage, wait, pin, label, zhint), side), strip);
   bg.querySelector(".modal").classList.add("ld-window");
 
   const renderer = new THREE.WebGLRenderer({ antialias: true }); renderer.setPixelRatio(Math.min(2, devicePixelRatio));
   renderer.setClearColor(0x081218); stage.append(renderer.domElement);
   const scene = new THREE.Scene(), cam = new THREE.PerspectiveCamera(42, 1, 0.1, 3000);
   const ctl = new OrbitControls(cam, renderer.domElement); ctl.enableDamping = true; ctl.maxPolarAngle = Math.PI * 0.49;   // never below the ground
-  const mat = new THREE.ShaderMaterial({ uniforms: { size: { value: 0.085 }, scale: { value: 500 } }, vertexShader: POINT_VS, fragmentShader: POINT_FS });
+  const mat = new THREE.ShaderMaterial({ uniforms: { size: { value: 0.085 }, scale: { value: 500 }, fogK: { value: 0 }, fogCol: { value: new THREE.Color(0x081218).convertLinearToSRGB() } },
+    vertexShader: POINT_VS, fragmentShader: POINT_FS });
   let pts = null, geo = null, pos = null, col = null, vis = null, groups = null;
   const mline = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]),
     new THREE.LineDashedMaterial({ color: 0xffffff, dashSize: 0.18, gapSize: 0.1, depthTest: false }));
@@ -531,6 +536,7 @@ export async function openLidar(spanId, opts = {}) {
   }
   function sideView() {   // the view a span opens on: from the side, on the nearest tree and most of the span
     const S = st.S, L = S.L, mid = new THREE.Vector3((S.crit.x + L / 2) / 2, Math.max(S.H0, S.H1) * 0.6, S.crit.z / 2);
+    ctl.maxDistance = Math.max(90, L * 2.6);   // further out, the zoom out takes over (zoomOut)
     ctl.target.copy(mid);
     cam.position.set(mid.x, mid.y + 5, S.crit.z + Math.max(28, L * 0.62));
     ctl.update();
@@ -549,12 +555,136 @@ export async function openLidar(spanId, opts = {}) {
     if (next) load(next.bay_id);
   }
 
+  // ---- zoom out: the span hands over to the vegetation needed around it (the feeder, the zone, the network, the national easements).
+  // The survey's far points already fade into the night-blue background. Zooming out past the furthest view (a trackpad pinch or
+  // scroll, a wheel, or Zoom out) the camera rises and that fade closes in while its colour lightens to the haze the map comes out of;
+  // coming back (the map zoomed in on the span, Back to the LiDAR view, or another span picked on the map) the map hazes over and the
+  // camera comes down onto the span from high above, at an angle, the cloud coming out of the haze and the sky settling back to night blue.
+  let zoom = null, zooming = false, acc = 0, quiet = 0, fly = null, fogFly = null, fogK = 0, next = [];
+  const afterFrame = (f) => { next.push(f); };   // f runs right after the next frame is drawn: what it changes shows with that frame
+  const SPH = new THREE.Spherical(), NIGHT = new THREE.Color(0x081218), HAZEC = new THREE.Color(HAZE), fogC = new THREE.Color();
+  function setFog(k) {   // k 0: the survey's own look; 1: all haze
+    fogK = Math.max(0, Math.min(1, k));
+    fogC.copy(NIGHT).lerp(HAZEC, Math.min(1, fogK * 1.25));
+    mat.uniforms.fogK.value = fogK; mat.uniforms.fogCol.value.copy(fogC).convertLinearToSRGB();   // as the screen shows it, like the clear colour
+    renderer.setClearColor(fogC);
+    if (groups) Object.entries(groups).forEach(([gk, g]) => { g.visible = !!st.over[gk] && fogK < 0.45; });   // the overlays go first
+    mline.visible = fogK < 0.45;
+    const o = (1 - fogK).toFixed(3); label.style.opacity = o; pin.style.opacity = o;
+  }
+  const easeOf = (curve) => (curve === "out" ? (k) => 1 - (1 - k) ** 3 : (k) => (k < 0.5 ? 2 * k * k : 1 - (-2 * k + 2) ** 2 / 2));
+  function fogTo(k1, ms, curve = "inout") {
+    const k0 = fogK, t0 = performance.now(), ease = easeOf(curve);
+    return new Promise((ok) => { fogFly = () => { const k = Math.min(1, (performance.now() - t0) / ms); setFog(k0 + (k1 - k0) * ease(k)); if (k >= 1) { fogFly = null; ok(); } }; });
+  }
+  function calm() { ctl._sphericalDelta?.set(0, 0, 0); ctl._panOffset?.set(0, 0, 0); if (ctl._scale !== undefined) ctl._scale = 1; }
+  function camTo(to, ms, curve = "inout") {   // the camera round the target: radius, polar angle and turn, eased (the controls rest meanwhile)
+    const from = new THREE.Spherical().setFromVector3(cam.position.clone().sub(ctl.target)), t0 = performance.now(), ease = easeOf(curve);
+    let dt = (to.theta ?? from.theta) - from.theta; dt = Math.atan2(Math.sin(dt), Math.cos(dt));
+    calm();
+    return new Promise((ok) => {
+      fly = () => {
+        const k = Math.min(1, (performance.now() - t0) / ms), e = ease(k);
+        SPH.set(from.radius + (to.r - from.radius) * e, from.phi + ((to.phi ?? from.phi) - from.phi) * e, from.theta + dt * e);
+        cam.position.setFromSpherical(SPH).add(ctl.target); cam.lookAt(ctl.target);
+        if (k >= 1) { fly = null; calm(); ok(); }
+      };
+    });
+  }
+  const atMax = () => cam.position.distanceTo(ctl.target) >= ctl.maxDistance * 0.985;
+  const push = (amount) => {
+    if (zoom || zooming || fly || !st.S) return;
+    if (amount <= 0 || !atMax()) { acc = 0; zhint.classList.remove("on"); return; }
+    acc += amount; zhint.classList.add("on");
+    clearTimeout(quiet); quiet = setTimeout(() => { acc = 0; zhint.classList.remove("on"); }, 350);
+    if (acc >= 60) { acc = 0; zhint.classList.remove("on"); zoomOut("gesture"); }
+  };
+  renderer.domElement.addEventListener("wheel", (e) => push(e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 100 : 1) * (e.ctrlKey ? 10 : 1)), { passive: true });
+  let g = null;   // Safari: a trackpad pinch arrives as gesture events
+  renderer.domElement.addEventListener("gesturestart", (e) => { e.preventDefault(); g = { r: cam.position.distanceTo(ctl.target) }; });
+  renderer.domElement.addEventListener("gesturechange", (e) => {
+    e.preventDefault(); if (!g || zoom || fly) return;
+    const want = g.r / Math.max(0.05, e.scale), max = ctl.maxDistance;
+    cam.position.copy(ctl.target).add(cam.position.clone().sub(ctl.target).setLength(Math.min(max, Math.max(ctl.minDistance || 1, want))));
+    if (want > max * 1.04) push(200);
+  });
+  renderer.domElement.addEventListener("gestureend", (e) => { e.preventDefault(); g = null; });
+  function edgeFog() {   // near the furthest view the fade closes in a little
+    if (zoom || zooming || fly || fogFly || !st.S) return;
+    const k = Math.max(0, Math.min(1, (cam.position.distanceTo(ctl.target) - ctl.maxDistance * 0.72) / (ctl.maxDistance * 0.28))) * 0.34;
+    if (Math.abs(fogK - k) > 0.002) setFog(k);
+  }
+  async function zoomOut(trigger = "button") {
+    const d = st.d;
+    if (zoom || zooming || fly || !d) return;   // one hand-over at a time
+    zooming = true; zoomB.disabled = true;
+    const max = ctl.maxDistance;
+    ctl.enabled = false; ctl.maxDistance = max * 1.9;
+    await Promise.all([camTo({ r: max * 1.7, phi: 0.32 }, 900), fogTo(1, 860)]);   // all haze now: the map goes in under it, then comes out of it
+    const body = bg.querySelector(".ld-body"), over = h("div", { class: "zm-over", style: "z-index:20;border-radius:10px;overflow:hidden;opacity:1;transition:none" });
+    body.append(over);
+    const half = ((d.length_m || 60) / 2 + 18);
+    const fp = d.lat ? [[d.lat - half / 110540, d.lon - half / (111320 * Math.cos(d.lat * Math.PI / 180))], [d.lat + half / 110540, d.lon + half / (111320 * Math.cos(d.lat * Math.PI / 180))]] : null;
+    let z;
+    try {
+      z = await mountZoom(over, { kind: "span", id: d.span_id, mode: "vegetation", footprint: fp, lat: d.lat, lon: d.lon, handover: trigger === "button", hazed: true,
+        hereLabel: "the span in the LiDAR view", backLabel: "Back to the LiDAR view", backTo: "LiDAR view",
+        onBack: (o) => zoomIn(o), onSpan: (sid, o) => zoomIn({ ...o, span: sid }), onLeave: () => bg.remove() });
+    } catch (e) {   // the vegetation around the span could not load: back down to the span, out of the haze, and say why
+      over.remove();
+      await Promise.all([camTo({ r: max * 0.97 }, 700), fogTo(0, 700)]);
+      ctl.maxDistance = max; ctl.enabled = true; zooming = false; zoomB.disabled = false;
+      toast(`${e.message} Please try again.`, "red");
+      return;
+    }
+    zooming = false;
+    ctl.maxDistance = max;
+    if (!bg.isConnected) { z.destroy(); return; }
+    zoom = z;
+    over.classList.add("on");
+  }
+  // back down: onto this span (o.span unset) or onto another one picked on the map (o.span), the map hazing over first (or the haze
+  // already over it, o.haze, when the map handed a span over)
+  async function zoomIn(o = {}) {
+    const z = zoom;
+    if (!z || zooming) return;
+    zoom = null; zooming = true;
+    const over = z.root.parentElement;
+    if (o.haze) { z.root.style.visibility = "hidden"; const c = o.haze; afterFrame(() => c.remove()); }   // (the map gone before its cover)
+    else await z.hazeTo(1, 600 * (1 - (o.p || 0)) + 60);
+    setFog(1);
+    z.destroy(); over.remove();
+    zooming = false; zoomB.disabled = false;
+    if (o.span && o.span !== st.d?.span_id) { load(o.span, { descend: true }); return; }
+    await descend();
+  }
+  // the drone comes down onto the span: from high above, turned a little, to the side view the span opens on, out of the haze
+  async function descend() {
+    if (!st.S) return;
+    sideView();
+    const end = new THREE.Spherical().setFromVector3(cam.position.clone().sub(ctl.target));
+    ctl.enabled = false;
+    const top = Math.max(160, end.radius * 4.2);
+    ctl.maxDistance = Math.max(ctl.maxDistance, top * 1.05);
+    setFog(1);
+    SPH.set(top, 0.35, end.theta + 0.8);
+    cam.position.setFromSpherical(SPH).add(ctl.target); cam.lookAt(ctl.target);
+    fogTo(0, 2300, "out");
+    await camTo({ r: end.radius, phi: end.phi, theta: end.theta }, 2600, "out");
+    ctl.maxDistance = Math.max(90, st.S.L * 2.6); ctl.enabled = true;
+  }
+
   // load (or move to) a span: its measured values, the survey and the cloud
-  async function load(id) {
+  async function load(id, how = {}) {
+    if (zoom) { zoomIn({ span: id }); return; }
+    prefetch("span", id, true);   // the vegetation zoom out's layers load in the background
     wait.hidden = false; label.hidden = true; pin.hidden = true;
     let d;
     try { d = await api(`/api/vegetation/lidar/${encodeURIComponent(id)}`); } catch (e) {
-      wait.textContent = e.status === 404 ? `${id} has no LiDAR survey result.` : "The LiDAR view could not be loaded. Please try again."; return;
+      wait.textContent = e.status === 404 ? `${id} has no LiDAR survey result.` : "The LiDAR view could not be loaded. Please try again.";
+      const dc = how.descend || (first && opts.descend);   // the haze over the way here clears, so the note shows
+      if (dc?.remove) dc.to(0, 300).then(() => dc.remove());
+      return;
     }
     st.d = d; st.S = null; st.mix = 0; st.later = false;
     title.textContent = `LiDAR view of ${d.span_id}`;
@@ -579,16 +709,24 @@ export async function openLidar(spanId, opts = {}) {
     groups = overlay(S, d.required_m); Object.values(groups).forEach((g) => scene.add(g)); showOverlays();
     wait.hidden = true; label.hidden = false; pin.hidden = false;
     resize(); paint(); measure(); paintSide(); sideView(); pass();
+    const dc = how.descend || (first && opts.descend);   // a span picked on the map: the haze that covered the way here goes, the span is
+    first = false;                                        // all haze too, and the drone comes down onto it
+    if (dc) { descend(); if (dc.remove) afterFrame(() => dc.to(0, 160).then(() => dc.remove())); }
   }
 
   const v3 = new THREE.Vector3();
   const loop = () => {
-    if (!bg.isConnected) { renderer.dispose(); geo?.dispose(); return; }
-    ctl.update(); renderer.render(scene, cam);
+    if (!bg.isConnected) { renderer.dispose(); geo?.dispose(); zoom?.destroy(); return; }
+    if (fogFly) fogFly();
+    if (fly) fly(); else ctl.update();   // a flight moves the camera itself: the controls would pull against it
+    edgeFog();
+    if (!zoom) renderer.render(scene, cam);   // under the zoom out the cloud is not drawn
+    if (next.length) { const q = next; next = []; q.forEach((f) => f()); }
     const at = label.dataset.at && JSON.parse(label.dataset.at);
     if (at && st.S) { v3.set(...at).project(cam); pin.style.left = `${(v3.x * 0.5 + 0.5) * stage.clientWidth}px`; pin.style.top = `${(-v3.y * 0.5 + 0.5) * stage.clientHeight}px`; pin.hidden = v3.z > 1; }
     requestAnimationFrame(loop);
   };
+  let first = true;   // a span picked on the map opens with the drone's descent (opts.descend: the haze that covered the way here)
   loop();
   load(spanId).catch((e) => toast(e.message, "red"));
 }

@@ -11,7 +11,7 @@
 #   --profile <p>       Databricks CLI profile (default: a profile for --host, created with an OAuth login if needed)
 #   --llm <endpoint>    model for SMS drafts and site-view speech (default: the newest Claude Haiku the workspace serves)
 #   --llm-plan <e>      model for AI-aided planning, notices and work packages (default: the newest Claude Opus available)
-#   --llm-vision <e>    model for the field photo checks (default: the newest Claude Sonnet available)
+#   --llm-vision <e>    model for the field photo checks, the fusion agents and the asset summaries (default: the newest Claude Sonnet available)
 #   --code-only         redeploy code and restart the app without rebuilding data (default when the data already exists)
 #   --rebuild           regenerate the data and rebuild everything even if it exists
 #   --live <minutes>    start the live engine for this many minutes after deploying
@@ -88,7 +88,7 @@ pick_model() {   # <role> <bundle variable> <model chosen with an option, or emp
 }
 pick_model "SMS drafts and site-view speech" llm_endpoint "$LLM" haiku sonnet
 pick_model "AI-aided planning, notices and work packages" llm_plan_endpoint "$LLM_PLAN" opus sonnet
-pick_model "field photo checks" llm_vision_endpoint "$LLM_VISION" sonnet opus
+pick_model "field photo checks, fusion agents and asset summaries" llm_vision_endpoint "$LLM_VISION" sonnet opus
 BUNDLE_VARS+=(--var "warehouse_id=$WAREHOUSE")
 
 sql() {   # one statement on the SQL warehouse; a failure is reported and returned (under set -e it stops the deploy)
@@ -139,11 +139,16 @@ if [[ "$MODE" == "rebuild" ]]; then
   step "medallion settle (the feeder trace can finish after the marts that read it)"; B run atlas_medallion
   # every gold mart, the feature marts included (planning bundles read the customers behind each switch from the trace)
   step "gold rebuild (gold first read the trace while it was still empty)"
-  B run atlas_medallion --full-refresh "$(grep -ho '^def gld_[a-z0-9_]*' pipelines/gold.py pipelines/planning.py pipelines/customers.py pipelines/vegetation.py pipelines/finance.py | sed 's/def //' | paste -sd, -)"
+  B run atlas_medallion --full-refresh "$(grep -ho '^def gld_[a-z0-9_]*' pipelines/gold.py pipelines/planning.py pipelines/customers.py pipelines/vegetation.py pipelines/finance.py pipelines/engineering.py pipelines/grid.py | sed 's/def //' | paste -sd, -)"
   step "ML (train, register, score)";                     B run atlas_ml
   # the planning marts read the ML scores (the zone load forecast and the span risk), which exist only once the ML job has run
   step "planning marts (now with the ML scores)"
   B run atlas_medallion --full-refresh "$(grep -o '^SQL\["gld_plan_[a-z_]*"\]' pipelines/planning.py | sed -E 's/SQL\["(.*)"\]/\1/' | grep -v transmission | paste -sd, -)"
+  # the engineering records are linked to their equipment by the fusion job (keys, rules, then the Foundation Model agents), which reads
+  # the engineering silver; the engineering marts read its links, so they are refreshed after it
+  step "fusion (engineering records to equipment: keys, rules, then the FMAPI agents)"; B run atlas_fusion
+  step "engineering marts (now with the fusion links)"
+  B run atlas_medallion --full-refresh "$(grep -ho '^def gld_eng_[a-z0-9_]*' pipelines/engineering.py | sed 's/def //' | paste -sd, -)"
 fi
 step "Lakebase setup, gold sync into Lakebase, Genie";    B run atlas_serving
 step "start the app";                                     B run atlas_app

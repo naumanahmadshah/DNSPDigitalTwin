@@ -70,7 +70,8 @@ def live_ddl():
                 notes.append(f"COMMENT ON COLUMN live.{name}.{col} IS '{note}'")
         out += [f"CREATE TABLE IF NOT EXISTS live.{name} (id BIGSERIAL PRIMARY KEY, {', '.join(cols)})",
                 f"CREATE INDEX IF NOT EXISTS {name}_ts ON live.{name} (ts)",
-                f"COMMENT ON TABLE live.{name} IS '{comment}'", *notes]
+                f"COMMENT ON TABLE live.{name} IS '{comment}'",
+                f"COMMENT ON COLUMN live.{name}.id IS 'Row id, in the order the records arrived.'", *notes]
     out.append("CREATE INDEX IF NOT EXISTS scada_element_ts ON live.scada (element, ts)")
     return out
 

@@ -1,5 +1,6 @@
 """Routes for the field status reports (the field app files them; Situations and Resources read them) and the Operations screen.
 Mounted by main.py with app.include_router(routes_fieldops.router)."""
+import core
 from fastapi import APIRouter, Body, Request
 
 import fieldreport as FR
@@ -10,7 +11,7 @@ router = APIRouter()
 
 def _actor(req: Request, crew_id=None):
     """The signed-in person when the request carries one (the control room), else the crew on the phone."""
-    return req.headers.get("x-forwarded-email") or req.headers.get("x-forwarded-preferred-username") or (f"crew {crew_id}" if crew_id else "field")
+    return core.who(req, (f"crew {crew_id}" if crew_id else "field"))
 
 
 # ---------------------------------------------------------------- field status reports

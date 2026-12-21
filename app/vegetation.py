@@ -654,7 +654,7 @@ def lidar(span_id):
                 required_m=REQUIRED_M[basis], basis_label=label("veg_basis", basis), category_label=v["category_label"],
                 species=v["dominant_species"], growth_m_per_year=v["growth_m_per_year"], hazard_tree=bool(v["hazard_tree"]),
                 bushfire_prone=bool(v["bushfire_prone"]), pole_lean_deg=v["pole_lean_deg"], customers_downstream=v["customers_downstream"],
-                risk_score=v["risk_score"])
+                risk_score=v["risk_score"], lat=v.get("lat"), lon=v.get("lon"))
 
 
 def region_feeders(area):
@@ -676,10 +676,10 @@ def feeder_spans(fid):
 
 
 def map_spans():
-    """Every surveyed span as a short line for the network map, coloured by its risk tier: [bay id, tier, clearance m, lat0, lon0, lat1, lon1]."""
+    """Every surveyed span as a short line for the network map, coloured by its risk tier: [bay id, tier, clearance m, lat0, lon0, lat1, lon1, feeder]."""
     rows = pq("""SELECT b.bay_id, b.risk_tier, b.clearance_m, ST_Y(ST_StartPoint(g.geom)) AS la0, ST_X(ST_StartPoint(g.geom)) AS lo0,
-                        ST_Y(ST_EndPoint(g.geom)) AS la1, ST_X(ST_EndPoint(g.geom)) AS lo1
+                        ST_Y(ST_EndPoint(g.geom)) AS la1, ST_X(ST_EndPoint(g.geom)) AS lo1, b.feeder_id
                  FROM gld_veg_bay b JOIN (SELECT span_id, ST_GeomFromText(geom_wkt, 4326) AS geom FROM gld_vegetation_risk
                                           WHERE geom_wkt IS NOT NULL) g ON g.span_id = b.bay_id""", ttl=600)
-    return dict(spans=[[r["bay_id"], r["risk_tier"], round(r["clearance_m"], 2), round(r["la0"], 6), round(r["lo0"], 6), round(r["la1"], 6), round(r["lo1"], 6)]
-                       for r in rows], tiers={t: label("veg_tier", t) for t in ("high_risk", "cut_required", "planned", "no_action")})
+    return dict(spans=[[r["bay_id"], r["risk_tier"], round(r["clearance_m"], 2), round(r["la0"], 6), round(r["lo0"], 6), round(r["la1"], 6), round(r["lo1"], 6),
+                        r["feeder_id"]] for r in rows], tiers={t: label("veg_tier", t) for t in ("high_risk", "cut_required", "planned", "no_action")})

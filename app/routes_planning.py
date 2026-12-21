@@ -1,5 +1,6 @@
 """API for Plan and invest (AI aided): /api/planning/... Drafts are asynchronous: a draft returns at once and the screen polls the step.
 Mounted by main.py (app.include_router). Errors come back as 400 with the reason (the app's ValueError handler)."""
+import core
 from fastapi import APIRouter, Body, Request
 
 import planning as PL
@@ -8,7 +9,7 @@ router = APIRouter()
 
 
 def _actor(req: Request):
-    return req.headers.get("x-forwarded-email") or req.headers.get("x-forwarded-preferred-username") or "presenter"
+    return core.who(req, "presenter")
 
 
 # ---------------------------------------------------------------- programmes being designed

@@ -23,7 +23,7 @@ variables:
     description: model for the AI-aided planning, notices and work packages; deploy.sh sets the newest Claude Opus that answers
     default: databricks-claude-opus-5-5
   llm_vision_endpoint:
-    description: vision model for the field photo checks; deploy.sh sets the newest Claude Sonnet that answers
+    description: vision model for the field photo checks and the fusion agents; deploy.sh sets the newest Claude Sonnet that answers
     default: databricks-claude-sonnet-5-5
 
 workspace:
@@ -57,10 +57,46 @@ resources:
           spark_python_task:
             python_file: feeds/pull_feeds.py
             parameters: ["--root", "/Volumes/${var.catalog}/${var.schema}/feeds"]
+        - task_key: engineering_files   # the substation plant, its records in every source system, the drawings, P&IDs and pictures
+          environment_key: std
+          spark_python_task:
+            python_file: generator/run_engineering.py
+            parameters: ["--src", "${workspace.file_path}", "--root", "/Volumes/${var.catalog}/${var.schema}/landing"]
+        - task_key: grid_files          # the national grid beyond the network: transmission layers, AEMO regions and interconnectors,
+          environment_key: std          # the connection points and the transmission companies' easement vegetation surveys
+          spark_python_task:
+            python_file: generator/run_grid.py
+            parameters: ["--src", "${workspace.file_path}", "--root", "/Volumes/${var.catalog}/${var.schema}/landing"]
+        - task_key: parse_drawings      # the fusion tables, then the document parser over every drawing rendition (on the warehouse)
+          depends_on: [{task_key: engineering_files}]
+          environment_key: eng
+          spark_python_task:
+            python_file: ops/engineering.py
+            parameters: ["parse", "--catalog", "${var.catalog}", "--schema", "${var.schema}", "--warehouse", "${var.warehouse_id}",
+                         "--root", "/Volumes/${var.catalog}/${var.schema}/landing"]
       environments:
         - environment_key: std
           spec:
             environment_version: "4"
+        - environment_key: eng
+          spec:
+            environment_version: "4"
+            dependencies: ["databricks-sdk>=0.60"]
+
+    atlas_fusion:
+      name: "${var.name} | fusion (engineering records to equipment: keys, rules, then the FMAPI agents)"
+      tasks:
+        - task_key: fuse
+          environment_key: eng
+          spark_python_task:
+            python_file: ops/engineering.py
+            parameters: ["fuse", "--catalog", "${var.catalog}", "--schema", "${var.schema}", "--endpoint", "${var.llm_vision_endpoint}",
+                         "--root", "/Volumes/${var.catalog}/${var.schema}/landing"]
+      environments:
+        - environment_key: eng
+          spec:
+            environment_version: "4"
+            dependencies: ["databricks-sdk>=0.60"]
 
     atlas_feeds:
       name: "${var.name} | public feeds (RFS, DEA, Open-Meteo)"
@@ -172,6 +208,8 @@ resources:
         - file: {path: pipelines/planning.py}
         - file: {path: pipelines/vegetation.py}
         - file: {path: pipelines/finance.py}
+        - file: {path: pipelines/engineering.py}
+        - file: {path: pipelines/grid.py}
 
   apps:
     atlas_app:
@@ -191,6 +229,7 @@ resources:
           - {name: ATLAS_LLM_VISION, value: "${var.llm_vision_endpoint}"}
           - {name: ATLAS_LIVE_JOB_ID, value: "${resources.jobs.atlas_live.id}"}
           - {name: ATLAS_FEEDS_JOB_ID, value: "${resources.jobs.atlas_feeds.id}"}
+          - {name: ATLAS_LANDING, value: "/Volumes/${var.catalog}/${var.schema}/landing"}
       resources:
         - name: warehouse   # Genie runs its SQL on this warehouse as the app
           sql_warehouse: {id: "${var.warehouse_id}", permission: CAN_USE}
@@ -209,6 +248,11 @@ resources:
           serving_endpoint: {name: "${var.llm_plan_endpoint}", permission: CAN_QUERY}
         - name: llm-vision
           serving_endpoint: {name: "${var.llm_vision_endpoint}", permission: CAN_QUERY}
+        - name: landing   # the source documents and pictures the Asset 360 view shows (read only)
+          uc_securable:
+            securable_full_name: "${var.catalog}.${var.schema}.landing"
+            securable_type: VOLUME
+            permission: READ_VOLUME
 
 targets:
   main:

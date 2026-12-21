@@ -1,7 +1,7 @@
 """Pull the real public feeds into the feeds volume, keeping each raw payload with a capture timestamp.
 
 Feeds (verified 31 Oct 2026): NSW RFS major incidents (GeoJSON) and fire danger ratings (XML), DEA Hotspots (WFS, bounding
-box of the footprint), Open-Meteo 72-hour forecast on a grid over the footprint (JSON).
+box of the footprint), Open-Meteo four-day (96-hour) forecast on a grid over the footprint (JSON).
 If a host cannot be reached, the error is recorded and the app keeps showing the last good capture.
 Usage: pull_feeds.py --root /Volumes/<c>/<s>/feeds [--loop-minutes N --every-seconds S]
 """

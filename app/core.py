@@ -86,6 +86,14 @@ class _PG:
 
 
 pg = _PG()
+
+
+def who(req, default="presenter"):
+    """Who made a request: the signed-in user the Apps proxy names, or default. A request from the test suite (it sends X-Atlas-Test-Run)
+    is recorded as that run's, so what a run leaves in the demo can be told from people's own work (testdata.py removes it)."""
+    u = req.headers.get("x-forwarded-email") or req.headers.get("x-forwarded-preferred-username") or default
+    run = req.headers.get("x-atlas-test-run")
+    return f"{u} (test run {run[:40]})" if run else u
 _pcache, _pcache_lock = {}, threading.Lock()
 
 
@@ -159,24 +167,26 @@ def write(prompt, system, max_tokens=600):
 
 
 # ------------------------------------------------------------------ Genie (Genie Agents API)
-_genie = {"id": "", "at": 0.0}
+_genie = {}   # title -> {"id", "at"}
 
 
-def genie_space():
-    """The id of the Genie space titled for this deployment, looked up again at most once a minute until it exists."""
-    if not _genie["id"] and time.time() - _genie["at"] > 60:
-        _genie["at"] = time.time()
+def genie_space(title=None):
+    """The id of the Genie space with this title (the deployment's own by default, or its engineering space), looked up again at most
+    once a minute until it exists."""
+    title = title or GENIE_TITLE
+    g = _genie.setdefault(title, {"id": "", "at": 0.0})
+    if not g["id"] and time.time() - g["at"] > 60:
+        g["at"] = time.time()
         try:
-            _genie["id"] = next((s["space_id"] for s in w.api_client.do("GET", "/api/2.0/genie/spaces").get("spaces") or []
-                                 if s.get("title") == GENIE_TITLE), "")
+            g["id"] = next((s["space_id"] for s in w.api_client.do("GET", "/api/2.0/genie/spaces").get("spaces") or [] if s.get("title") == title), "")
         except Exception:  # noqa: BLE001 - Genie is optional: the button stays hidden
             pass
-    return _genie["id"]
+    return g["id"]
 
 
-def genie_link():
+def genie_link(title=None):
     """Where the Genie button opens the space: Genie in Databricks One, the business-user surface (not the authoring workspace)."""
-    space = genie_space()
+    space = genie_space(title)
     if not space:
         return None
     host = w.config.host.rstrip("/")

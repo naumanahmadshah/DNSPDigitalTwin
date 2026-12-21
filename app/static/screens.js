@@ -4,6 +4,13 @@ import { api, post, h, $, n0, n1, n2, pct, money, ago, hhmm, day, title, st, til
 import { go, every } from "./app.js";
 import * as RM from "./rm.js";
 import { openLidar, warmLidar } from "./lidar.js";
+import { openSummary } from "./summary.js";
+import { assetName } from "./sld.js";
+import { spanCanvas, hoverWide } from "./spanlines.js";
+// the zoom out (from any asset up to the national grid) loads on first use
+const zoomTo = (kind, id, mode) => import("./zoom.js").then((m) => m.openZoom(kind, id, mode));
+const whereBtn = (kind, id, mode = "network") => h("button", { class: "btn small", type: "button", title: "Zoom out to see how it connects into the network, up to the national grid",
+  onclick: () => zoomTo(kind, id, mode) }, "Where it connects");
 
 const view = $("#view");
 const cnt = (n, one, many = `${one}s`) => `${n0(n)} ${+n === 1 ? one : many}`;
@@ -23,7 +30,8 @@ export async function network(stop) {
   const zsel = h("select", { class: "zone-pick", onchange: (e) => { ZONE = e.target.value || null; network(stop); } },
     h("option", { value: "" }, "All zone substations"), zones.map(([id, n]) => h("option", { value: id, selected: id === ZONE ? "" : null }, n)));
   view.append(h("div", { class: "screen-h" }, h("h1", {}, "Network"),
-    h("div", { class: "right" }, stop !== "bulk_supply" ? zsel : null, h("a", { class: "btn", href: "#/map" }, "Network map"))),
+    h("div", { class: "right" }, stop !== "bulk_supply" ? zsel : null, h("a", { class: "btn", href: "#/map" }, "Network map"),
+      h("a", { class: "btn", href: "#/zoom/network/all", title: "From our network out to the national grid: where it takes supply and how the regions connect" }, "Zoom out to the grid"))),
     h("div", { class: "tabs" }, STOPS.map(([k, l, i]) => h("a", { href: `#/network/${k}`, class: k === stop ? "on" : "" }, h("img", { src: `/static/icons/${i}.png?v=teal` }), l))));
   const body = h("div", { class: "tabbody" });
   view.append(body);
@@ -35,6 +43,13 @@ export async function network(stop) {
       table([{ l: "Bulk supply point", k: "name" }, { l: "Transmission substations", k: "transmission_substations", r: 1 }, { l: "Zone substations", k: "zones", r: 1 },
         { l: "Load now MW", k: "mw_now", r: 1 }, { l: "Capacity MVA", k: "capacity_mva", r: 1 },
         { l: "Use", f: (r) => pct(r.mw_now / r.capacity_mva * 100), r: 1 }], d.rows, null, { noScroll: 1 })));
+    const conn = h("div", {}, h("p", { class: "muted" }, "Reading the transmission connection points."));
+    body.append(card("Where our network meets the transmission network", "Each bulk supply point is Transgrid's 330/132 kV substation. Choose one to zoom out from it to the national grid.", conn));
+    api("/api/grid/backbone").then((g) => conn.replaceChildren(table([{ l: "Bulk supply point", k: "bsp_name" }, { l: "Transgrid substation", k: "tnsp_substation" },
+      { l: "Connection point (TNI)", k: "connection_point_id" }, { l: "Connected", f: (r) => (r.connection_type === "loop-in" ? "Looped into a 330 kV line" : "Fed radially") },
+      { l: "330 kV lines in", f: (r) => (r.line_names || []).join("; ") }, { l: "Circuits", k: "circuits_in", r: 1 },
+      { l: "Agreed maximum demand MW", f: (r) => n0(r.agreed_max_demand_mw), r: 1 }, { l: "Loss factor 2026-27", f: (r) => r.mlf.toFixed(4), r: 1 }],
+      g.connections, (r) => zoomTo("bsp", r.bsp_id), { noScroll: 1 }))).catch((e) => conn.replaceChildren(h("p", { class: "muted" }, `The connection points could not be read: ${e.message}`)));
   }
   if (stop === "transmission_substations") {
     d = { ...d, rows: inZone(d.rows) };
@@ -82,9 +97,10 @@ export async function network(stop) {
     body.append(h("div", { class: "glance" }, tile("Distribution substations", n0((sm.red || 0) + (sm.amber || 0) + (sm.green || 0))), tile("Need action", n0(sm.red), "Substations overloaded at peak or with reverse flow.", "red"),
       tile("Watch", n0(sm.amber), "Substations to watch.", "amber")),
       card("Distribution substations to act on", "Estimated peak use (customers and EV chargers) and midday reverse flow (rooftop solar).",
-        table([{ l: "Substation", k: "ds_id" }, { l: "Status", f: (r) => st(r.status) }, { l: "Type", k: "ds_type" }, { l: "kVA", k: "kva", r: 1 }, { l: "Customers", k: "customers", r: 1 },
+        table([{ l: "Substation", k: "ds_id" }, { l: "Status", f: (r) => st(r.status) }, { l: "Type", f: (r) => r.ds_type_label || "-" }, { l: "kVA", k: "kva", r: 1 }, { l: "Customers", k: "customers", r: 1 },
           { l: "Solar kW", k: "solar_kw", r: 1 }, { l: "Peak use", f: (r) => pct(r.est_peak_utilisation * 100), r: 1 }, { l: "Reverse flow", f: (r) => pct(r.est_midday_reverse_flow * 100), r: 1 },
-          { l: "", f: (r) => h("a", { href: `#/scene/feeder/${r.feeder_id}` }, "Site view") }], inZone(d.rows), (r) => openAsset(r.ds_id), { max: 560 })));
+          { l: "", f: (r) => h("a", { href: `#/scene/ds/${encodeURIComponent(r.ds_id)}`, title: "This substation's street, estate or line in 3D", onclick: (e) => e.stopPropagation() }, "Site view") }],
+          inZone(d.rows), (r) => openAsset(r.ds_id), { max: 560 })));
   }
   if (stop === "customers_der") {
     d = { ...d, rows: inZone(d.rows) };
@@ -130,7 +146,7 @@ async function transmissionDetail(r) {
   drawer(h("h2", {}, r.name), h("p", { class: "muted" }, `${r.kv} kV supply from ${r.bulk_supply_name}, stepped down to ${r.secondary_kv} kV on ${r.transformers} × ${r.transformer_mva} MVA transformers`),
     st(r.status), " ",
     h("a", { class: "btn small", href: `#/scene/transmission/${r.ts_id}`, onclick: () => $("#drawer").classList.remove("open") }, "Site view"), " ",
-    h("button", { class: "btn small", onclick: () => openAsset(r.ts_id) }, "Asset record"),
+    h("button", { class: "btn small", onclick: () => openAsset(r.ts_id) }, "Asset record"), " ", whereBtn("ts", r.ts_id),
     h("div", { class: "kv", style: "margin:12px 0" }, ...[["Firm capacity (N-1)", `${n0(r.firm_mva)} MVA`], ["30-day peak", `${n1(r.peak_mw_30d)} MW, ${pct(r.peak_utilisation_30d * 100)} of firm`],
       ["Zone substations fed", n0(r.zone_count)], ["Customers in those zones", n0(r.customers)],
       ["Zones with no other site", (r.single_transmission_zones || []).map(zoneName).join(", ") || "None"]].flatMap(([k, v]) => [h("div", { class: "k" }, k), h("div", {}, v)])),
@@ -143,7 +159,7 @@ async function transmissionDetail(r) {
 async function txDetail(r) {
   const c = chartBox("tall");
   drawer(h("h2", {}, r.name), h("p", { class: "muted" }, `${r.rating_mva} MVA, built ${r.year_built || ""}`), st(r.status), " ",
-    h("a", { class: "btn small", href: `#/scene/zone/${r.zs_id}`, onclick: () => $("#drawer").classList.remove("open") }, "Site view"),
+    h("a", { class: "btn small", href: `#/scene/zone/${r.zs_id}`, onclick: () => $("#drawer").classList.remove("open") }, "Site view"), " ", whereBtn("zone", r.zs_id),
     h("div", { class: "kv", style: "margin:12px 0" }, ...[["MW live", n1(r.mw_live)], ["Top oil now", `${n1(r.top_oil_live)} °C`], ["30-day peak use", pct(r.peak_utilisation_30d * 100)],
       ["Hydrogen", `${n0(r.h2_now)} ppm (90 days ago ${n0(r.h2_90d_ago)})`]].flatMap(([k, v]) => [h("div", { class: "k" }, k), h("div", {}, v)])),
     h("h4", {}, "Load and top oil, last 30 days"), c, h("p", { class: "small muted" }, "Live values update every 4 seconds from SCADA. History comes from the historian archive."));
@@ -164,7 +180,7 @@ async function feederDetail(r) {
   const c = chartBox("tall"), out = h("div");
   drawer(h("h2", {}, r.feeder_name), h("p", { class: "muted" }, `${r.feeder_id}, ${r.area_label}, ${cnt(r.customers, "customer", "customers")}, ${cnt(r.life_support, "life support customer", "life support customers")}`),
     feederState(r), " ", h("a", { class: "btn small", href: `#/scene/feeder/${r.feeder_id}`, onclick: () => $("#drawer").classList.remove("open") }, "Site view"), " ",
-    h("button", { class: "btn small", onclick: () => openAsset(r.feeder_id + "-CB01") }, "Feeder breaker"), " ",
+    h("button", { class: "btn small", onclick: () => openAsset(r.feeder_id + "-CB01") }, "Feeder breaker"), " ", whereBtn("feeder", r.feeder_id), " ",
     h("button", { class: "btn small", onclick: () => RM.raiseJob({ job_type: "ASSET_INSPECTION", title: `Line patrol ${r.feeder_id}`, feeder_id: r.feeder_id,
       customers: r.customers, where: `${r.feeder_name}, ${n0(r.customers)} customers` }) }, "Raise a job"),
     h("div", { class: "kv", style: "margin:12px 0" }, ...[["Overhead / underground", `${n1(r.overhead_km)} / ${n1(r.underground_km)} km`], ["Poles", n0(r.poles)], ["Bushfire-prone spans", pct(r.bushfire_share * 100)],
@@ -183,7 +199,7 @@ async function feederDetail(r) {
 async function zoneDetail(r, name) {
   const out = h("div", {}, loading("Loading the zone's customers."));
   drawer(h("h2", {}, name), h("p", { class: "muted" }, `${cnt(r.customers, "customer", "customers")} on ${cnt(r.feeders, "feeder", "feeders")} and ${cnt(r.ds, "distribution substation", "distribution substations")}, across ${cnt(r.suburbs, "suburb", "suburbs")}.`),
-    h("a", { class: "btn small", href: `#/scene/zone/${r.zs_id}`, onclick: () => $("#drawer").classList.remove("open") }, "Site view"),
+    h("a", { class: "btn small", href: `#/scene/zone/${r.zs_id}`, onclick: () => $("#drawer").classList.remove("open") }, "Site view"), " ", whereBtn("zone", r.zs_id),
     h("div", { class: "kv", style: "margin:12px 0" }, ...[["Life support", n0(r.life_support)], ["Critical sites", n0(r.critical)], ["Rooftop solar", `${n1(r.solar_mw)} MW`],
       ["Home batteries", n0(r.batteries)], ["EV chargers", n0(r.ev_chargers)]].flatMap(([k, v]) => [h("div", { class: "k" }, k), h("div", {}, v)])), out);
   const z = await api(`/api/zone-customers/${r.zs_id}`);
@@ -233,13 +249,14 @@ export async function mapScreen() {
   view.innerHTML = "";
   const el = h("div", { class: "map tall" });
   const side = h("div", { class: "area-side" });
-  const layers = { fires: true, hotspots: true, weather: true, outages: true, transmission: true, vegetation: false };
+  const layers = { fires: true, hotspots: true, weather: true, outages: true, transmission: true, grid: false, vegetation: false };
   const bar = h("div", { class: "layers" }, Object.keys(layers).map((k) => h("label", {}, h("input", { type: "checkbox", checked: layers[k] ? "" : null, onchange: (e) => toggle(k, e.target.checked) }),
     { fires: "Fires (RFS, live)", hotspots: "Satellite hotspots (DEA)", weather: "Storm gusts (forecast)", outages: "Live outages",
-      transmission: "132 kV circuits and transmission substations", vegetation: "Vegetation clearance by span (LiDAR)" }[k])));
+      transmission: "132 kV circuits and transmission substations", grid: "Transmission network, 220 to 500 kV, and interconnectors", vegetation: "Vegetation clearance by span (LiDAR)" }[k])));
   view.append(h("div", { class: "screen-h" }, h("h1", {}, "Network map"), h("span", { class: "q" }, "Hazards near the network, and the assets and customers within their reach.")), bar,
     h("div", { style: "display:grid;grid-template-columns:1fr 420px;gap:14px" }, el, side));
   const m = mapIn(el, [-33.62, 150.85], 9);
+  window.__hzmap = m;   // test hook for headless checks (the hazard map)
   const groups = {};
   const load = {
     fires: async () => {
@@ -269,14 +286,16 @@ export async function mapScreen() {
       netCache = netCache || await api("/api/map/network");
       return transmissionLayer(L.layerGroup());
     },
-    // every surveyed span, coloured by its risk tier (on a canvas, so all 20,000 draw quickly); a span opens in the LiDAR view
+    grid: async () => (await import("./zoom.js")).gridLayer(),   // the transmission companies' networks and the interconnectors (fires near them matter)
+    // every surveyed span, coloured by its risk tier (on a canvas, so all 20,000 draw quickly), every tier at one width; a span opens in
+    // the LiDAR view, and a click a few pixels off a span still takes the nearest one (spanlines.js)
     vegetation: async () => {
       warmLidar();   // a span on this layer opens the LiDAR view: its models start loading now
       const d = await api("/api/vegetation/map-spans");
-      const g = L.layerGroup(), canvas = L.canvas({ padding: 0.3 });
+      const g = L.layerGroup(), canvas = spanCanvas({ padding: 0.3 });
       const COL = { high_risk: "#d2462f", cut_required: "#c98a1e", planned: "#2f7dc4", no_action: "#2e9c6a" };
       for (const [id, t, c, a0, o0, a1, o1] of d.spans) {
-        L.polyline([[a0, o0], [a1, o1]], { renderer: canvas, color: COL[t] || "#5f7185", weight: t === "no_action" ? 2 : 4, opacity: t === "no_action" ? .45 : .95 })
+        hoverWide(L.polyline([[a0, o0], [a1, o1]], { renderer: canvas, color: COL[t] || "#5f7185", weight: 4, opacity: t === "no_action" ? .45 : .95 }))
           .bindTooltip(`${id}, ${d.tiers[t] || t}: ${n2(c)} m clearance. Select the span for its LiDAR view.`)
           .on("click", (e) => { L.DomEvent.stopPropagation(e); openLidar(id); }).addTo(g);
       }
@@ -436,11 +455,32 @@ const JOB_FOR = { zone_substation: "SUBSTATION_MAINT", distribution_substation: 
 const JOB_VERB = { zone_substation: "Maintain", distribution_substation: "Maintain", cb: "Test the protection on", recloser: "Test the protection on", underground_cable: "Repair",
   pole: "Inspect and repair", span: "Inspect and repair" };
 
+// the asset classes the engineering register holds (Asset 360): the switchyard plant and its sites, the feeder devices and the distribution substations
+const ENGINEERING = new Set(["zone_substation", "transmission_substation", "zone_transformer", "transmission_transformer", "cb", "recloser", "gas_switch", "fuse",
+  "swer_isolator", "nop", "distribution_substation"]);
+export const open360 = (id, panel) => import("./asset360.js").then((m) => m.openAsset360(id, panel));
+
 // quiet: opened from the site view, where the lineworker running to the asset is the wait, so no veil over the scene
 export async function openAsset(id, quiet = false) {
   drawer(quiet ? h("p", { class: "muted" }, "Loading the details.") : loading());
   let a;
   try { a = await api(`/api/asset/${encodeURIComponent(id)}`); } catch (e) {
+    if (e.status === 404) {   // switchyard plant and components are in the engineering register, not the network register
+      const s = await api(`/api/a360/${encodeURIComponent(id)}`).catch(() => null);
+      if (s) {
+        const q = s.equipment;
+        drawer(h("h2", {}, assetName(q) || id), h("p", { class: "muted" }, [q.eq_class_label, q.site_name].filter(Boolean).join(" at ")),
+          h("div", { class: "row" }, h("button", { class: "btn small primary", type: "button", title: "Engineering view: diagram, drawings, condition, work, safety, pictures and documents",
+            onclick: () => { $("#drawer").classList.remove("open"); open360(id); } }, "Asset 360"),
+            h("button", { class: "btn small", type: "button", title: "A summary of everything on record about this asset", onclick: () => openSummary(id, assetName(q)) }, "Asset Summary"),
+            s.site?.site_id ? whereBtn("any", q.feeder_id || s.site.site_id) : null),
+          (s.insights || []).length ? h("div", { class: "ad-sec" }, h("h4", {}, "Key insights"), h("ul", {}, s.insights.slice(0, 3).map((i) => h("li", {}, i.text)))) : null,
+          h("div", { class: "ad-sec" }, h("h4", {}, "Asset register"), h("div", { class: "kv" }, ...[["Designation", q.designation], ["Manufacturer", q.manufacturer], ["Model", q.model],
+            ["Serial number", q.serial_number], ["Installed", q.install_year], ["Part of", (s.chain || []).map(assetName).join(", ")], ["Functional location", q.floc],
+            ["SAP equipment number", q.sap_equnr]].filter(([, v]) => v).flatMap(([k, v]) => [h("div", { class: "k" }, k), h("div", {}, String(v))]))));
+        return;
+      }
+    }
     drawer(h("h2", {}, id), h("p", { class: "muted" }, e.status === 404 ? "This record is not in the asset register." : "The record could not be loaded. Please try again."));
     return;
   }
@@ -448,8 +488,10 @@ export async function openAsset(id, quiet = false) {
   if (a.kind === "nmi") {
     const c = chartBox("short");
     drawer(h("h2", {}, `NMI ${r.nmi}`), h("p", { class: "muted" }, `${r.address || ""}, ${r.customer_type_label || ""}`),
-      h("button", { class: "btn small", onclick: () => RM.raiseJob({ job_type: "SERVICE_CALL", title: `Service call, ${r.address || r.nmi}`, nmi: r.nmi, feeder_id: r.feeder_id,
-        lat: r.lat, lon: r.lon, customers: 1, where: `${r.address || ""}, supplied by ${r.ds_id} on ${r.feeder_id}` }) }, "Raise a job"),
+      h("div", { class: "row" }, h("button", { class: "btn small", type: "button", title: "A summary of everything on record about this premises", onclick: () => openSummary(r.nmi, r.address || `NMI ${r.nmi}`) }, "Asset Summary"),
+        whereBtn("nmi", r.nmi),
+        h("button", { class: "btn small", onclick: () => RM.raiseJob({ job_type: "SERVICE_CALL", title: `Service call, ${r.address || r.nmi}`, nmi: r.nmi, feeder_id: r.feeder_id,
+          lat: r.lat, lon: r.lon, customers: 1, where: `${r.address || ""}, supplied by ${r.ds_id} on ${r.feeder_id}` }) }, "Raise a job")),
       h("div", { class: "kv" }, ...[["Location", r.lat != null ? `${(+r.lat).toFixed(5)}, ${(+r.lon).toFixed(5)}, ${n0(r.elevation_m)} m above sea level` : "-"], ["Supplied by", r.ds_id], ["Feeder", r.feeder_id], ["Life support", r.life_support ? `Yes (${r.life_support_equipment})` : "No"], ["Critical site", r.critical_site || "No"],
         ["Rooftop solar", r.solar_kw ? `${r.solar_kw} kW` : "None"], ["Battery / EV", `${r.has_battery ? "Battery" : "No battery"}; ${r.has_ev_charger ? "EV charger" : "No EV charger"}`]].flatMap(([k, v]) => [h("div", { class: "k" }, k), h("div", {}, v)])),
       h("h4", {}, "Systems"), h("div", { class: "kv" }, ...a.systems.flatMap(([k, v]) => [h("div", { class: "k" }, k), h("div", {}, v)])),
@@ -492,12 +534,16 @@ export async function openAsset(id, quiet = false) {
   const nothing = !jobs.length && !reps.length && !a.outages.length && !a.defects.length && !photos.length;
   const reopen = () => openAsset(id, true);
   drawer(h("h2", {}, r.name || r.asset_id), h("p", { class: "muted" }, `${r.asset_class_label}${r.feeder_id ? " on " + r.feeder_id : ""}`),
-    h("div", { class: "row" }, scene ? h("a", { class: "btn small", href: scene, onclick: () => $("#drawer").classList.remove("open") }, "Site view") : null,
+    h("div", { class: "row" }, ENGINEERING.has(r.asset_class) ? h("button", { class: "btn small primary", type: "button", title: "Engineering view: diagram, drawings, condition, work, safety, pictures and documents",
+        onclick: () => { $("#drawer").classList.remove("open"); open360(r.asset_id); } }, "Asset 360") : null,
+      h("button", { class: "btn small", type: "button", title: "A summary of everything on record about this asset", onclick: () => openSummary(r.asset_id, r.name || r.asset_id) }, "Asset Summary"),
+      scene ? h("a", { class: "btn small", href: scene, onclick: () => $("#drawer").classList.remove("open") }, "Site view") : null,
       r.asset_class === "overhead_span" ? (warmLidar(), h("button", { class: "btn small", type: "button", onclick: () => openLidar(r.asset_id) }, "LiDAR view")) : null,
+      whereBtn("asset", r.asset_id, r.asset_class === "overhead_span" ? "vegetation" : "network"),
       r.lat != null ? h("button", { class: "btn small", onclick: () => RM.raiseJob({ job_type: JOB_FOR[r.asset_class] || "HV_MAINT", title: `${JOB_VERB[r.asset_class] || "Inspect and repair"} ${r.name || r.asset_id}`,
         asset_id: r.asset_id, feeder_id: r.feeder_id, lat: r.lat, lon: r.lon, customers: r.customers_downstream || 0, priority: r.open_defects ? 4 : 3,
         where: `${r.asset_class_label}${r.feeder_id ? " on " + r.feeder_id : ""}; ${n0(r.customers_downstream)} customers downstream`, onRaised: reopen }) }, "Raise a job") : null),
-    strip,
+    ENGINEERING.has(r.asset_class) ? null : strip,   // where Asset 360 is offered it carries the counts; the strip stays for poles, spans and cables
     live.length ? sec("Work in progress", ...live.map(jobCard)) : null,
     sits.length ? sec("Open situations", table([{ l: "Situation", k: "title" }, { l: "Severity", f: (x) => title(x.severity) }, { l: "Link", f: (x) => x.how }],
       sits, (x) => { $("#drawer").classList.remove("open"); go(`#/situations/${x.situation_id}`); }, { noScroll: 1 })) : null,
@@ -507,13 +553,13 @@ export async function openAsset(id, quiet = false) {
     a.outages.length ? sec("Past failures and outages", table([{ l: "Start", f: (x) => day(x.start_time) }, { l: "Cause", k: "cause_label" },
       { l: "Minutes", k: "duration_min", r: 1 }, { l: "Customers", k: "customers_interrupted", r: 1 }], a.outages, null, { noScroll: 1 })) : null,
     sec("Work orders", a.orders.length
-      ? [h("p", { class: "muted small" }, `${n0(os.n)} work order${os.n === 1 ? "" : "s"}, ${money(os.total)} spent in total${a.orders.some((x) => x.asset_id !== r.asset_id) ? `, with the work on its ${r.asset_class === "pole" ? "span" : "pole"}` : ""}`),
+      ? [h("p", { class: "muted small" }, `${n0(os.n)} work order${os.n === 1 ? "" : "s"}, ${money(os.total)} spent in total${a.orders.some((x) => x.asset_id !== r.asset_id) ? `, with the work on its ${r.asset_class === "pole" ? "span" : /transformer/.test(r.asset_class) ? "components" : "pole"}` : ""}`),
         table([{ l: "Type", k: "order_type_label" }, { l: "On", f: (x) => x.asset_id === r.asset_id ? "This asset" : x.asset_id }, { l: "What", k: "description" },
           { l: "Created", f: (x) => day(x.created_date) }, { l: "Status", k: "status_label" }, { l: "Cost", f: (x) => money(x.cost_aud), r: 1 }], a.orders, null, { noScroll: 1 })]
       : h("p", { class: "muted small" }, "No work orders on record for this asset.")),
     done.length ? sec("Completed jobs", ...done.map(jobCard)) : null,
     nothing ? h("p", { class: "muted small ad-sec" }, "No jobs, defects, outages, field reports or photos on record for this asset.") : null,
-    sec("Condition and impact", kv([["Installed", r.install_year], ["Age", r.age_years ? `${r.age_years} years` : null], ["Material / type", r.material],
+    sec("Condition and impact", kv([["Installed", r.install_year], ["Age", r.age_years ? `${r.age_years} years` : null], ["Material / type", r.material_label],
       ["Rating", r.rating ? `${n1(r.rating)} ${r.rating_unit || ""}` : null], ["Open defects", a.defects.length], ["Customers downstream", r.customers_downstream != null ? n0(r.customers_downstream) : null],
       ["Life support downstream", r.life_support_downstream != null ? n0(r.life_support_downstream) : null],
       ["Fault probability (1 year)", a.fault_probability !== null && a.fault_probability !== undefined ? pct(a.fault_probability * 100) : null]])),

@@ -217,7 +217,7 @@ pre.sql { background: #f7f9fc; border: 1px solid var(--line); border-radius: 8px
 @keyframes spin { to { transform: rotate(360deg); } }
 
 /* ---------------- 3D site view: a site list beside a full-height stage, light inked tags, a comic speech bubble (as upstream) */
-.s3 { display: grid; grid-template-columns: 236px 1fr; gap: 12px; height: calc(100vh - 110px); min-height: 560px; }
+.s3 { display: grid; grid-template-columns: 236px 1fr; gap: 12px; height: calc(100vh - 186px); min-height: 560px; }   /* fits the view, so nothing scrolls under a click */
 .s3-stage { position: relative; border-radius: 12px; overflow: hidden; border: 1px solid var(--line); background: linear-gradient(160deg, #e9eef4, #dde5ee); }
 .s3-stage canvas { display: block; cursor: grab; }
 .s3-side { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 8px; overflow: auto; font-size: 12px; }

@@ -213,3 +213,37 @@ def gld_veg_plan_baseline():
           .withColumn("capacity_per_month", F.lit(PLAN_BAYS_PER_MONTH)))
     return _cm(df.select("bay_id", "bay_label", "feeder_id", "zs_id", "risk_tier", "risk_tier_label", "plan_seq", "plan_month",
                          "plan_month_label", "plan_wave", "capacity_per_month", "risk_score", "customers_downstream"), PLAN_COMMENTS)
+
+
+# ------------------------------------------------------------------ vegetation needed, rolled up on H3 cells (the vegetation zoom out)
+HEX_RES = [5, 6, 7, 8]   # about 250, 36, 5 and 0.7 square kilometres a cell: the region, district, zone and feeder views of the zoom out
+HEX_COMMENTS = [
+    ("res", "H3 resolution of the cell (5, 6, 7 or 8; each finer resolution has cells about a seventh the area)."),
+    ("h3", "H3 cell id."), ("bays", "Surveyed bays (spans) in the cell, from the latest LiDAR campaign."),
+    ("high_risk", "Bays at high risk (inside the clearance and red in the risk model)."), ("cut_required", "Bays inside the required clearance."),
+    ("planned", "Bays predicted to grow in within 12 months."), ("no_action", "Bays needing nothing this year."),
+    ("need_share", "Share of the cell's bays that need cutting now (high risk or cut required), 0 to 1: the colour of the vegetation zoom out."),
+    ("high_risk_share", "Share of the cell's bays at high risk, 0 to 1."), ("bushfire_bays", "Bays on bushfire-prone land."),
+    ("hazard_trees", "Bays with a hazard tree recorded."), ("customers_at_intrusion", "Customers downstream of the cell's bays inside the clearance."),
+    ("feeders", "Feeders with bays in the cell."), ("zs_ids", "Zone substations whose feeders cross the cell."),
+    ("lat", "Average latitude of the cell's bays."), ("lon", "Average longitude of the cell's bays."), ("geo", "Cell boundary as GeoJSON."),
+]
+
+
+@dp.materialized_view(comment="Vegetation needed, rolled up on H3 cells at four resolutions (about 250, 36, 5 and 0.7 square kilometres): the bays "
+                              "in each cell by risk tier and the share needing cutting now. The vegetation zoom out colours the network by it.")
+def gld_veg_hex():
+    df = spark.sql(f"""
+      WITH r AS (SELECT explode(array({', '.join(map(str, HEX_RES))})) res),
+      b AS (SELECT r.res, h3_longlatash3(v.lon, v.lat, r.res) cell, v.* FROM gld_veg_bay v CROSS JOIN r WHERE v.lat IS NOT NULL AND v.lon IS NOT NULL)
+      SELECT res, h3_h3tostring(cell) h3, count(*) bays,
+             count_if(risk_tier = 'high_risk') high_risk, count_if(risk_tier = 'cut_required') cut_required,
+             count_if(risk_tier = 'planned') planned, count_if(risk_tier = 'no_action') no_action,
+             round(count_if(risk_tier IN ('high_risk', 'cut_required')) / count(*), 4) need_share,
+             round(count_if(risk_tier = 'high_risk') / count(*), 4) high_risk_share,
+             count_if(bushfire_prone) bushfire_bays, count_if(hazard_tree) hazard_trees,
+             CAST(coalesce(sum(CASE WHEN classification = 'current_intrusion' THEN customers_downstream END), 0) AS BIGINT) customers_at_intrusion,
+             array_sort(collect_set(feeder_id)) feeders, array_sort(collect_set(zs_id)) zs_ids,
+             round(avg(lat), 6) lat, round(avg(lon), 6) lon, h3_boundaryasgeojson(cell) geo
+      FROM b GROUP BY res, cell""")
+    return _cm(df, HEX_COMMENTS)

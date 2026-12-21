@@ -562,6 +562,8 @@ def decide(sid, rec_id, action, actor, reason=None, crew_id=None, message=None, 
     r = pg.q("SELECT * FROM atlas.recommendation WHERE rec_id = %s AND situation_id = %s", (rec_id, sid), one=True)
     if not r:
         raise NotFound(rec_id)
+    if (crew_id or message or audience) and not (r["payload"] or {}).get("_orig"):   # what it said before it was adjusted: Undo puts it back
+        _remember(r, _orig=dict(title=r["title"], payload=r["payload"] or {}))
     if crew_id and r["kind"] == "dispatch":   # adjusted to another crew from the dispatch list
         r["payload"] = dict(r["payload"] or {}, crew_id=crew_id)
         _remember(r, crew_id=crew_id)
@@ -623,6 +625,9 @@ def undo(sid, rec_id, actor):
         elif k == "welfare":
             out.append("The welfare call stays on the record, and the crew keeps the time it was given.")
     pg.q("UPDATE atlas.recommendation SET status = 'proposed', decided_at = NULL, decided_by = NULL, reason = NULL WHERE rec_id = %s", (rec_id,))
+    if p.get("_orig"):   # an adjusted recommendation goes back to what it proposed (its crew, its wording and audience), not the adjustment
+        pg.q("UPDATE atlas.recommendation SET title = %s, payload = %s::jsonb WHERE rec_id = %s",
+             (p["_orig"]["title"], json.dumps(p["_orig"]["payload"], default=str), rec_id))
     pg.q("INSERT INTO atlas.situation_event (situation_id, actor, action, detail) VALUES (%s,%s,'undone',%s)",
          (sid, actor, json.dumps(dict(rec=r["title"], was=r["status"], effects=out), default=str)))
     pg.q("UPDATE atlas.situation SET status = 'decided', updated_at = now() WHERE situation_id = %s AND status NOT IN ('closed')", (sid,))

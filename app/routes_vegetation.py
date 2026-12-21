@@ -1,5 +1,6 @@
 """Vegetation management routes (feature 6): the office API under /api/vegetation, the offline-first contractor API under
 /api/vegetation/contractor, and the contractor's mobile page at /contractor. main.py includes this router. Logic is in app/vegetation.py."""
+import core
 import os
 
 from fastapi import APIRouter, HTTPException, Request
@@ -13,7 +14,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 def _actor(req: Request):
     """The signed-in person (the same header the rest of the app reads)."""
-    return req.headers.get("x-forwarded-email") or req.headers.get("x-forwarded-preferred-username") or "presenter"
+    return core.who(req, "presenter")
 
 
 def _guard(fn, *args, **kwargs):

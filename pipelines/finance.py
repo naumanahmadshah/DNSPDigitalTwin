@@ -99,7 +99,7 @@ def finance_sql(prefix=""):
       rel AS (SELECT trunc(day, 'MM') month, sum(CASE WHEN NOT is_major_event_day THEN saidi ELSE 0 END) saidi, count(*) days
               FROM {prefix}gld_reliability_daily GROUP BY 1),
       wo AS (SELECT trunc(completed_date, 'MM') month, sum(cost_aud) cost FROM {prefix}gld_work_order
-             WHERE completed_date <= date'{AS_OF}' AND order_type <> 'PM04' GROUP BY 1),
+             WHERE completed_date <= date'{AS_OF}' AND order_type IN ('PM01', 'PM02', 'PM03') GROUP BY 1),   -- corrective work only: PM04 to PM08 are planned
       outg AS (SELECT trunc(outage_date, 'MM') month, count(*) n FROM {prefix}slv_outage WHERE NOT momentary AND NOT planned GROUP BY 1),
       line AS (
         SELECT c.month, 'network_fixed' line, n.fixed amt, n.fixed bud, false twin,

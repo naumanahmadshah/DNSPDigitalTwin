@@ -34,6 +34,8 @@ const routes = {
   veg: (tab) => vegetation(tab || "capture"),
   assets: (tab) => assetManagement(tab || "review"),
   scene: (kind, id) => S2.scene3d(kind, id),
+  zoom: (kind, id) => import("./zoom.js").then((m) => m.zoomScreen(kind, id)),   // from any asset up to the national grid (network or vegetation)
+  ingestion: () => import("./ingest.js").then((m) => m.ingestion()),   // how each source would be ingested in production (a description)
 };
 
 // One screen renders at a time. A hash change mid-render clears the view at once (an in-flight 3D build sees its stage detached
@@ -49,7 +51,7 @@ function route() {
 const OPS_TABS = [["ops", "#/ops", "Restoration and switching", "tab_ops.png?v=1"], ["network", "#/network/zone_substations", "Network", "tab_network.png?v=1"],
   ["res", "#/res/control", "Field staff management", "tab_res.png?v=1"], ["veg", "#/veg/capture", "Vegetation management", "tab_veg.png?v=1"],
   ["assets", "#/assets/review", "Asset management", "tab_assets.png?v=1"]];
-const OPS_OF = { map: "network", scene: "network" };   // the routes shown under another screen's tab
+const OPS_OF = { map: "network", scene: "network", zoom: "network" };   // the routes shown under another screen's tab
 function sectionTabs(r) {
   const nav = $("#section"), tab = OPS_OF[r] || r, on = OPS_TABS.some(([k]) => k === tab);
   nav.classList.toggle("on", on);
@@ -74,6 +76,7 @@ async function render() {
     view.innerHTML = "";
     view.append(h("div", { class: "card" }, h("h3", {}, "Something went wrong"), h("p", { class: "muted" }, e.message)));
     console.error(e);
+    document.dispatchEvent(new CustomEvent("route-failed", { detail: { hash: location.hash, message: e.message } }));   // a haze over the way here clears
   }
 }
 // moving to another screen closes the side drawer (a redraw of the same screen, such as the Command Centre's refresh, keeps it open)
@@ -85,6 +88,20 @@ window.addEventListener("hashchange", (e) => {
   if (leavePlan(from, to, proceed) || leaveVegWizard(from, to, proceed)) { history.replaceState(null, "", from); return; }
   $("#drawer").classList.remove("open"); route();
 });
+// a screen asked for at the address the page is already at (the zoom out's map picking the view it covers) is drawn again
+document.addEventListener("route-again", () => route());
+// A script error in someone's browser reaches the app's log, with where it happened and the address, so a fault seen on one machine can
+// be found (each different message once, and no more than 20 a page load).
+const reported = new Set();
+function reportError(event, message, stack) {
+  const m = String(message || "").slice(0, 300);
+  if (!m || reported.has(m) || reported.size >= 20) return;
+  reported.add(m);
+  const body = { event, message: m, stack: String(stack || "").split("\n").slice(0, 5).join(" < ").slice(0, 900), hash: location.hash, ua: navigator.userAgent.slice(0, 80) };
+  try { navigator.sendBeacon?.("/api/client/log", new Blob([JSON.stringify(body)], { type: "application/json" })); } catch (e) { /* the log is best effort */ }
+}
+window.addEventListener("error", (e) => reportError("script_error", e.message, e.error?.stack || `${e.filename}:${e.lineno}:${e.colno}`));
+window.addEventListener("unhandledrejection", (e) => reportError("unhandled_rejection", e.reason?.message || e.reason, e.reason?.stack));
 export const go = (hash) => { location.hash = hash; };
 export { every };
 

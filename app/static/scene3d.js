@@ -16,12 +16,16 @@ import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import { Line2 } from "three/addons/lines/Line2.js";
 import { LineGeometry } from "three/addons/lines/LineGeometry.js";
 import { LineMaterial } from "three/addons/lines/LineMaterial.js";
-import { api, post, h, n0, n1, loading } from "./ui.js";
-import { openAsset } from "./screens.js";
+import { api, post, h, n0, n1, loading, toast } from "./ui.js";
+import { openAsset, open360 } from "./screens.js";
+import { mountZoom, prefetch } from "./zoom.js";
 
 const COL = { red: 0xe0533a, amber: 0xe0a53a, green: 0x3fb27f };
 const HEX = (c) => "#" + c.toString(16).padStart(6, "0");
-const SKY = 0xb7b3ab;
+// Photo mode (?photo=1): the same site in natural colour, without ink, tags or the lineworker, under a pale sky. The deploy's image
+// library (site, close-up and drone pictures of the same equipment) is rendered from it by tools/render_evidence.mjs.
+const PHOTO = typeof location !== "undefined" && new URLSearchParams(location.search).has("photo");
+const SKY = PHOTO ? 0xd3dbe0 : 0xb7b3ab;
 
 // model -> [real-world size in metres, which dimension that is: "h" height, "len" longest side of the footprint]
 const SIZE = {
@@ -192,16 +196,21 @@ function lean(t, H) {   // which way (and how far) a tree's crown sits off its b
 // so a suburb or a line leaving the site has no hard end (EDGE: its centre and radii, set per site).
 const INK = [new Map(), new Map()], TINT = new Map();
 const EDGE = { c: { value: new THREE.Vector2() }, r: { value: new THREE.Vector2(1e5, 1e5) } }, FADE = [0.72, 1.0];
+// The hand-over's haze (0 at rest, 1 all haze; setFog). The ink look is laid over the fogged colour (a fogged wall reads lighter grey, a
+// fogged asset keeps some of its colour), so on its own the fog never reaches the fog colour inside the site; as the haze closes in it is
+// laid over the ink look as well, and all haze is the fog colour exactly, the same as the sky round the site.
+const HAZE_K = { value: 0 };
 function makeInk(src, sat, colour) {
   const m = new THREE.MeshStandardMaterial({ map: src.map || null, color: colour != null ? new THREE.Color(colour) : src.map ? 0xffffff : (src.color || new THREE.Color(0xbbbbbb)),
     roughness: 1, metalness: 0, side: THREE.DoubleSide });
-  m.customProgramCacheKey = () => (sat ? "inkC" : "inkG");
+  m.customProgramCacheKey = () => (PHOTO ? "inkP" : sat ? "inkC" : "inkG");
   m.onBeforeCompile = (sh) => {
-    sh.uniforms.edgeC = EDGE.c; sh.uniforms.edgeR = EDGE.r;
+    sh.uniforms.edgeC = EDGE.c; sh.uniforms.edgeR = EDGE.r; sh.uniforms.hazeK = HAZE_K;
     sh.vertexShader = "varying vec2 vEdge;\n" + sh.vertexShader.replace("#include <project_vertex>", "#include <project_vertex>\nvEdge = (modelMatrix * vec4(transformed, 1.0)).xz;");
-    sh.fragmentShader = "uniform vec2 edgeC, edgeR; varying vec2 vEdge;\n" + sh.fragmentShader.replace("#include <dithering_fragment>", `#include <dithering_fragment>
+    sh.fragmentShader = "uniform vec2 edgeC, edgeR; uniform float hazeK; varying vec2 vEdge;\n" + sh.fragmentShader.replace("#include <dithering_fragment>", `#include <dithering_fragment>
       vec3 c = gl_FragColor.rgb; float l = dot(c, vec3(0.299, 0.587, 0.114));
-      ${sat ? "c = mix(vec3(l), c, 1.9); gl_FragColor.rgb = c * 1.3 + diffuseColor.rgb * 0.42;" : "gl_FragColor.rgb = vec3(0.10 + 0.88 * smoothstep(0.0, 0.7, l));"}
+      ${PHOTO ? "gl_FragColor.rgb = mix(vec3(l), c, 1.12) * 1.1;" : sat ? "c = mix(vec3(l), c, 1.9); gl_FragColor.rgb = c * 1.3 + diffuseColor.rgb * 0.42;" : "gl_FragColor.rgb = vec3(0.10 + 0.88 * smoothstep(0.0, 0.7, l));"}
+      gl_FragColor.rgb = mix(gl_FragColor.rgb, fogColor, min(1.0, fogFactor * hazeK * 3.0));
       gl_FragColor.rgb = mix(gl_FragColor.rgb, fogColor, smoothstep(${FADE[0].toFixed(2)}, ${FADE[1].toFixed(2)}, length((vEdge - edgeC) / edgeR)));`);
   };
   return m;
@@ -258,9 +267,10 @@ const TEX = {
 // drawn over the lit scene before tone mapping. Silhouettes everywhere; interior creases only close to the camera.
 const OutlineShader = {
   uniforms: { tDiffuse: { value: null }, tNormal: { value: null }, tDepth: { value: null }, res: { value: new THREE.Vector2(1, 1) }, near: { value: 0.5 }, far: { value: 3000 }, view: { value: 60 },
-    projInv: { value: new THREE.Matrix4() }, camWorld: { value: new THREE.Matrix4() }, edgeC: EDGE.c, edgeR: EDGE.r },
+    projInv: { value: new THREE.Matrix4() }, camWorld: { value: new THREE.Matrix4() }, edgeC: EDGE.c, edgeR: EDGE.r, fogK: { value: 0 },
+    fogNear: { value: 150 }, fogFar: { value: 560 } },
   vertexShader: "varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }",
-  fragmentShader: `uniform sampler2D tDiffuse, tNormal, tDepth; uniform vec2 res; uniform float near, far, view; uniform mat4 projInv, camWorld; uniform vec2 edgeC, edgeR; varying vec2 vUv;
+  fragmentShader: `uniform sampler2D tDiffuse, tNormal, tDepth; uniform vec2 res; uniform float near, far, view, fogK, fogNear, fogFar; uniform mat4 projInv, camWorld; uniform vec2 edgeC, edgeR; varying vec2 vUv;
     float lin(float d){ float z = d * 2.0 - 1.0; return (2.0 * near * far) / (far + near - z * (far - near)); }
     vec3 N(vec2 uv){ return texture2D(tNormal, uv).xyz * 2.0 - 1.0; }
     void main(){
@@ -274,7 +284,7 @@ const OutlineShader = {
       float crease = smoothstep(0.55, 0.95, ne) * (1.0 - smoothstep(view * 0.7, view * 1.15, d0));
       vec4 vp = projInv * vec4(vUv * 2.0 - 1.0, texture2D(tDepth, vUv).x * 2.0 - 1.0, 1.0);
       vec2 wp = (camWorld * vec4(vp.xyz / vp.w, 1.0)).xz;   // ink fades out ahead of the colour at the site's edge
-      float e = max(crease, smoothstep(0.03, 0.08, de)) * fade * (1.0 - smoothstep(0.6, 0.9, length((wp - edgeC) / edgeR)));
+      float e = max(crease, smoothstep(0.03, 0.08, de)) * fade * (1.0 - smoothstep(0.6, 0.9, length((wp - edgeC) / edgeR))) * (1.0 - fogK) * (1.0 - smoothstep(fogNear, fogFar, d0) * min(1.0, fogK * 4.0));   // the ink goes into the haze with the scene
       gl_FragColor = vec4(mix(col.rgb, vec3(0.03, 0.025, 0.02), e), col.a);
     }`,
 };
@@ -304,9 +314,24 @@ function engine() {
   const controls = new OrbitControls(camera, r.domElement);
   controls.enableDamping = true; controls.dampingFactor = 0.08; controls.screenSpacePanning = false; controls.minPolarAngle = 0.22; controls.maxPolarAngle = 1.36;
   controls.minDistance = 7; controls.zoomSpeed = 0.9;
-  R = { r, scene, camera, sun, world, normalMat, nrmT, composer, outline, controls, S: null, raf: 0, clock: new THREE.Clock() };
+  R = { r, scene, camera, sun, world, normalMat, nrmT, composer, outline, controls, S: null, raf: 0, clock: new THREE.Clock(), next: [] };
   R.route = (from, box) => route(R.S, from, box);   // the lineworker's router, for headless path checks
   window.__s3 = R;   // test hook for headless checks (camera moves, scene counts, walk routes)
+  // and guards for the drawing itself, while the page is in view (each tells the log when it acts):
+  // - a view paused for the zoom out's map, with the map gone and the page not moved on, comes back down into its site;
+  // - a site on the screen, not under the zoom out, that has not been drawn for two seconds starts drawing again.
+  setInterval(() => {
+    if (!R.S || !R.r.domElement.isConnected || document.visibilityState !== "visible") return;
+    const now = performance.now();
+    if (R.paused) {
+      if (R.zoom?.root?.isConnected) R.strandSince = 0;
+      else if (now - (R.strandSince ||= now) > 2500) { R.strandSince = 0; tell("paused_without_map", R.S); unstrand(R.S); }
+      return;
+    }
+    R.strandSince = 0;
+    if (now - (R.lastFrame || 0) > 2000) { tell("drawing_restarted", R.S); cancelAnimationFrame(R.raf); R.raf = 0; R.clock.getDelta(); loop(); }
+  }, 1000);
+  R.THREE = THREE;   // and for the image library's renders (camera placement and projecting points to the picture)
   return R;
 }
 function clearWorld() {
@@ -475,6 +500,7 @@ function needs(d) {
     "cable_riser_pole", "wood_pole", "concrete_pole", "gum_tree_tall", "street_tree", "house_brick", "house_weatherboard", "street_light"];
   if (k === "transmission") return [...base, "power_transformer", "cb_bay", "capacitor_bank", "switchroom", "control_kiosk", "zone_sub_gate", "substation_fence",
     "cable_riser_pole", "concrete_pole", "gum_tree_tall", "street_tree"];
+  if (k === "plant") return [...base, "power_transformer", "cb_bay", "switchroom", "zone_sub_gate", "substation_fence", "gum_tree_tall", "street_tree"];
   const poles = [...new Set((d.poles || []).map(POLE_MODEL))];
   if (k === "street") return [...base, ...poles, "wood_pole", "house_brick", "house_weatherboard", "solar_house", "solar_house_2", "colorbond_fence", "street_tree",
     "street_light", "wheelie_bins", "parked_car", "hazard_tree", "broken_pole", "defect_pole", "cockatoo", "crane_truck"];
@@ -617,6 +643,7 @@ async function faultCrew(S, fault, x, zLine, out) {
 
 async function buildRural(S) {
   const d = S.d, P = d.poles || [], N = P.length;
+  if (N < 2) throw new Error(`${d.title || "This line"} has no poles on record to draw.`);
   // terrain: rolling hills, a little flatter along the easement
   // rolling ground that steepens away from the easement, rising behind the bush to a timbered ridge (the Ranges) in the haze
   const ss = (a, b, v) => { const t = THREE.MathUtils.clamp((v - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
@@ -757,7 +784,8 @@ async function buildZone(S) {
   TX.forEach((t, i) => {
     const o = S.put("power_transformer", xs[i], zT, { sat: 1, solid: true }), b = S.put("cb_bay", xs[i], zB, { sat: 1, solid: true });
     S.asset(o, { ...t, open: t.asset_id }, { pri: 3 });
-    S.tag(`Subtransmission bay ${i + 1}`, null, new THREE.Vector3(xs[i], 11.5, zB), { pri: 0 });
+    if (b) S.asset(b, { asset_id: `${t.asset_id}-HVCB`, label: `Subtransmission bay ${i + 1}`, status: "green", open: `${t.asset_id}-HVCB`,
+      facts: { label: `Transformer ${i + 1} HV circuit breaker bay` } }, { pri: 0, tagY: 11.5 });
     const ti = o?.userData.info, bi = b?.userData.info;
     if (ti?.bushings?.length === 3 && bi?.bushings) {
       const tb = ti.bushings.map((p) => o.localToWorld(p.clone())), bb = bi.bushings.map((p) => b.localToWorld(p.clone()));
@@ -781,8 +809,10 @@ async function buildZone(S) {
   const sw = S.put("switchroom", -22, 15, { solid: true, scale: buildingScale(S.crew) });
   S.tag("11 kV switchroom", null, new THREE.Vector3(-22, topOf(sw) + 1, 15), { pri: 1 });
   S.put("control_kiosk", -8.5, 20, { sat: 1, solid: true });
-  const cap = S.put("capacitor_bank", 24, 14, { sat: 1, solid: true });
-  if (cap) S.tag("Capacitor bank", null, new THREE.Vector3(24, 6.5, 14), { pri: 1 });
+  // the capacitor bank, where the register has one (d.capacitor false: none; undefined or null: a deployment without the register)
+  const cap = d.capacitor === false ? null : S.put("capacitor_bank", 24, 14, { sat: 1, solid: true });
+  if (cap && d.capacitor) S.asset(cap, { asset_id: d.capacitor.asset_id, label: d.capacitor.label, status: "green", open: d.capacitor.asset_id, facts: { label: d.capacitor.label } }, { pri: 1 });
+  else if (cap) S.tag("Capacitor bank", null, new THREE.Vector3(24, 6.5, 14), { pri: 1 });
   // feeders leave the switchroom underground and rise up riser poles along the street, then head off overhead
   const left = FD.slice(0, Math.ceil(FD.length / 2)), right = FD.slice(Math.ceil(FD.length / 2));
   const place = (list, s) => list.map((f, j) => ({ f, x: s * (12 + j * 9) }));
@@ -911,7 +941,8 @@ async function buildTransmission(S) {
   const d = S.d, TX = d.transformers || [], IN = (d.incoming || []).slice(0, 2), OUT = d.circuits || [];
   const n = Math.max(1, TX.length), xs = TX.map((_, i) => 24 + (i - (n - 1) / 2) * 28);   // transformers in a row, centred on x = 24
   const XF = 72, Z0 = -86, Z1 = 44;   // a fenced yard about 145 by 130 m
-  const site = { asset_id: d.ts_id, label: d.title, status: d.status || "green", facts: d.facts || {}, open: d.ts_id };
+  const site = { asset_id: d.ts_id, label: d.title, status: d.status || "green", facts: d.facts || {}, open: d.site_open === undefined ? d.ts_id : d.site_open };
+  const kv1 = d.facts?.kv || 132;   // 132 kV in at a transmission substation; 330 kV at a bulk supply point
   S.bounds = [-140, -150, 140, 120];
   S.edge = [0, -40, 240, 300];
   S.ground("grass");
@@ -935,7 +966,7 @@ async function buildTransmission(S) {
   // 132 kV: the incoming circuits land on the line gantry at the back of the yard, one bay each
   const bayX = IN.length > 1 ? [-49.5, -32.5] : [-41], zG = -72, HG = 17;
   const gantry = tsGantry(S, [-58, -41, -24], zG, HG, bayX.slice(0, Math.max(1, IN.length)));
-  S.asset(gantry.steel, site, { pri: 2, text: "132 kV line gantry" });
+  S.asset(gantry.steel, site, { pri: 2, text: `${kv1} kV line gantry` });
   // the double-circuit tower line from the bulk supply point, out through the back fence into the haze
   const towers = [0, 1, 2, 3, 4].map((k) => tsTower(S, -41 - k * 14, -112 - k * 270, Math.atan2(14, 270) * (k ? 1 : 0.5)));
   towers.forEach((t, k) => {
@@ -947,7 +978,7 @@ async function buildTransmission(S) {
   towers.forEach((t) => {
     if (IN[0]) S.asset(t.steel, { ...IN[0], open: IN[0].asset_id }, { pri: 1, text: false });
   });
-  const incomingLabel = IN.length ? `132 kV from ${String(IN[0].bsp_name || "the bulk supply point").replace(/ bulk supply point$/i, "")}` : "132 kV double-circuit line";
+  const incomingLabel = d.incoming_label || (IN.length ? `132 kV from ${String(IN[0].bsp_name || "the bulk supply point").replace(/ bulk supply point$/i, "")}` : "132 kV double-circuit line");
   S.tag(incomingLabel, null, towers[0].peak.clone().add(new THREE.Vector3(0, 4, 0)), { pri: 3 });
   for (let c = 0; c < IN.length; c++) {
     const side = c === 0 ? "L" : "R";
@@ -962,11 +993,11 @@ async function buildTransmission(S) {
   bayX.slice(0, IN.length).forEach((x, c) => {
     const b = S.put("cb_bay", x, zL, { sat: 1, solid: true, scale: 1.3 }), p = bb(b);
     if (p.length === 3) p.forEach((q, k) => { S.wire(gantry.ends[c][k], q, 0.8, 0.07); S.wire(q, bus(k, q.x), 0.5, 0.07); });
-    S.tag(`132 kV circuit ${c + 1} bay`, null, new THREE.Vector3(x, 15, zL), { pri: 1 });
+    S.tag(`${kv1} kV circuit ${c + 1} bay`, null, new THREE.Vector3(x, 15, zL), { pri: 1 });
   });
   const x0 = Math.min(-60, Math.min(...xs) - 12), x1 = Math.max(62, Math.max(...xs) + 12);
   const busTube = tsBusbar(S, x0, x1, zBus, HB);
-  S.asset(busTube, site, { pri: 2, text: "132 kV busbar" });
+  S.asset(busTube, site, { pri: 2, text: `${kv1} kV busbar` });
 
   // transformer bays: 132 kV breaker off the busbar, then the transformers with firewalls between them
   xs.forEach((x, i) => {
@@ -984,12 +1015,15 @@ async function buildTransmission(S) {
   const kv2 = d.facts?.secondary_kv || (OUT[0]?.facts?.kv) || 33;
   S.crew = 1.3;   // the yard's bays and poles are drawn at 1.3 times life size to read from the pulled-back view: the crew and ute match them
   const swr = S.put("switchroom", -36, 26, { solid: true, scale: buildingScale(S.crew) });   // both buildings sized so their doors fit the crew
-  S.tag(`${kv2} kV switchroom`, null, new THREE.Vector3(-36, topOf(swr) + 1, 26), { pri: 2 });
+  S.tag(d.site_kind === "grid" ? (d.facts?.secondary_kv ? `${d.facts.secondary_kv} kV relay room` : "Relay room") : `${kv2} kV switchroom`, null,
+    new THREE.Vector3(-36, topOf(swr) + 1, 26), { pri: 2 });
   const cpb = S.put("switchroom", 40, 30, { solid: true, scale: buildingScale(S.crew) });
   S.tag("Control and protection building", null, new THREE.Vector3(40, topOf(cpb) + 1, 30), { pri: 1 });
   S.put("control_kiosk", xs[0] + 18, 24, { sat: 1, solid: true });
-  S.put("capacitor_bank", -54, -14, { sat: 1, solid: true, scale: 1.3 });
-  S.tag(`${kv2} kV capacitor bank`, null, new THREE.Vector3(-54, 8, -14), { pri: 1 });
+  if (d.capacitor !== false) {   // only where the register has one (or the register is not in this deployment)
+    S.put("capacitor_bank", -54, -14, { sat: 1, solid: true, scale: 1.3 });
+    S.tag(`${kv2} kV capacitor bank`, null, new THREE.Vector3(-54, 8, -14), { pri: 1 });
+  }
 
   // the outgoing circuits: cable to a riser pole at the street, then overhead on tall concrete poles into the haze (labels staggered in height)
   const half = Math.ceil(OUT.length / 2);
@@ -1015,6 +1049,299 @@ async function buildTransmission(S) {
   S.start = new THREE.Vector3(0, 0, 36);
   S.view = { target: new THREE.Vector3(0, 4, -22), dist: 190, theta: 1.45, phi: 1.12, max: 420 };   // the zone substation's start, pulled back for the bigger yard
   S.fog = [170, 420];
+}
+
+// ---------------------------------------------------------------- a power station of the national grid (not ours), drawn by its fuel
+// Generation plant has no catalogue models, so it is built from simple shapes in the ink look: a gas plant's turbine units and exhaust
+// stacks (with the heat recovery boilers, the steam turbine hall and the air-cooled condenser of a combined cycle), a coal station's
+// boiler houses, chimney, cooling towers and coal yard, a hydro dam with its reservoir, penstocks and powerhouse, a wind farm's turbines
+// (their rotors turning), a solar farm's rows of panels, a battery's containers. Every plant has its generator transformers and the
+// switchyard where its lines leave for the grid, into the haze.
+const PLANT = { wall: 0x8e979d, wall2: 0x7b848a, roof: 0x666e73, concrete: 0xb2aca2, stack: 0xa0998e, dark: 0x45443f, panel: 0x34465e,
+  white: 0xcfccc4, water: 0x7c919e, pipe: 0x707c82, coal: 0x2e2c29, blade: 0xd7d4cc };
+const pAt = (S, x, z, y = 0) => S.gy(x, z) + y;
+function pBox(S, x, z, w, h, dz, hex, { y = 0, rot = 0 } = {}) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, dz), tsMat(hex));
+  m.position.set(x, pAt(S, x, z, y) + h / 2, z); m.rotation.y = rot;
+  return S.own(m);
+}
+function pCyl(S, x, z, rBottom, rTop, h, hex, { y = 0, seg = 28 } = {}) {
+  const m = new THREE.Mesh(new THREE.CylinderGeometry(rTop, rBottom, h, seg), tsMat(hex));
+  m.position.set(x, pAt(S, x, z, y) + h / 2, z);
+  return S.own(m);
+}
+// a pipe or duct between two points (a cylinder along the segment)
+function pPipe(S, a, b, r, hex) {
+  const m = new THREE.Mesh(tsAlong(new THREE.CylinderGeometry(r, r, a.distanceTo(b), 14).translate(0, a.distanceTo(b) / 2, 0), a, b), tsMat(hex));
+  return S.own(m);
+}
+// a natural-draught cooling tower: a hyperboloid shell (widest at the base, narrowest two thirds up)
+function pCoolingTower(S, x, z, rBase, h, hex) {
+  const throat = rBase * 0.62, yT = h * 0.72, b = yT / Math.sqrt((rBase / throat) ** 2 - 1), pts = [];
+  for (let i = 0; i <= 24; i++) { const y = (h * i) / 24; pts.push(new THREE.Vector2(throat * Math.sqrt(1 + ((y - yT) / b) ** 2), y)); }
+  const m = new THREE.Mesh(new THREE.LatheGeometry(pts, 40), tsMat(hex));
+  m.position.set(x, pAt(S, x, z), z);
+  return S.own(m);
+}
+
+// the switchyard: the line gantry, a breaker bay per line, the generator transformers (one per unit, up to four) and the tower line(s)
+// leaving through the back fence; centred on (x0, z0), the lines leaving towards dz (-1 away from the camera, +1 towards it). Returns
+// where the transformers stand and the gate.
+function plantYard(S, d, x0, z0, units, dz = -1, gts = true) {
+  const kv = d.kv || 330, L = (d.lines || []).slice(0, 2), n = Math.max(1, Math.min(4, units)), s = -dz;   // s: towards the gate
+  const XF = 58, Zb = z0 + dz * 46, Zg = z0 + s * 40, Z0 = Math.min(Zb, Zg), Z1 = Math.max(Zb, Zg);
+  S.strip("gravel", x0 - XF, Z0, x0 + XF, Z1, 0.03, 9);
+  const fw = S.info("substation_fence")?.foot[0] || 4;
+  const run = (ax, az, bx, bz, gap) => {
+    const len = Math.hypot(bx - ax, bz - az), k = Math.max(1, Math.round(len / fw)), step = len / k, rot = Math.atan2(-(bz - az), bx - ax);
+    for (let i = 0; i < k; i++) {
+      const t = (i + 0.5) / k, x = ax + (bx - ax) * t, z = az + (bz - az) * t;
+      if (gap && Math.abs(x - x0) < gap) continue;
+      const f = S.put("substation_fence", x, z, { rot }); if (f) { f.scale.x *= step / fw; S.block(f); }
+    }
+  };
+  run(x0 - XF, Zb, x0 + XF, Zb); run(x0 - XF, Zg, x0 + XF, Zg, 5); run(x0 - XF, Z0, x0 - XF, Z1); run(x0 + XF, Z0, x0 + XF, Z1);
+  S.put("zone_sub_gate", x0, Zg, { rot: dz < 0 ? 0 : Math.PI });
+  const bayX = L.length > 1 ? [x0 - 26, x0 - 9] : [x0 - 17], zG = z0 + dz * 34, HG = 17, HT = kv >= 330 ? 46 : 34;
+  const gantry = tsGantry(S, [x0 - 34, x0 - 17, x0], zG, HG, bayX, dz);
+  S.asset(gantry.steel, { asset_id: `${d.node_id}-YARD`, label: `${kv} kV switchyard`, status: d.status, facts: { kv, lines: (d.lines || []).length }, open: null }, { pri: 2 });
+  const towers = [0, 1, 2, 3].map((k) => tsTower(S, bayX[0] - k * 12, zG + dz * (40 + k * 270), -dz * Math.atan2(12, 270) * (k ? 1 : 0.5), HT));
+  towers.forEach((t, k) => {
+    const nx = towers[k + 1]; if (!nx) return;
+    for (const side of ["L", "R"]) for (let p = 0; p < 3; p++) S.wire(t[side][p], nx[side][p], 7.5, 0.07);
+    S.wire(t.peak, nx.peak, 6, 0.04);
+  });
+  const to = L.map((l) => l.other).filter(Boolean);
+  S.tag(to.length ? `${kv} kV to ${to.join(" and ")}` : `${kv} kV line`, null, towers[0].peak.clone().add(new THREE.Vector3(0, 4, 0)), { pri: 3 });
+  for (let c = 0; c < Math.max(1, L.length); c++) {
+    const side = c === 0 ? "L" : "R";
+    for (let p = 0; p < 3; p++) S.wire(towers[0][side][2 - p], gantry.ends[Math.min(c, gantry.ends.length - 1)][side === "L" ? p : 2 - p], 2.2, 0.07);
+  }
+  const bb = (o) => (o?.userData.info?.bushings || []).map((p) => o.localToWorld(p.clone()));
+  const bays = bayX.map((x, c) => {
+    const b = S.put("cb_bay", x, zG + s * 14, { sat: 1, solid: true, scale: 1.3, rot: dz < 0 ? 0 : Math.PI }), p = bb(b);
+    if (p.length === 3) p.forEach((q, k) => S.wire(gantry.ends[c][k], q, 0.8, 0.07));
+    return p;
+  });
+  const txAt = [];
+  for (let i = 0; i < (gts ? n : 0); i++) {
+    const x = x0 - ((n - 1) * 16) / 2 + i * 16, z = z0 + s * 16;
+    const o = S.put("power_transformer", x, z, { sat: 1, solid: true, scale: 1.5, rot: dz < 0 ? 0 : Math.PI }), q = bb(o), p = bays[Math.min(i, bays.length - 1)];
+    if (p?.length === 3 && q.length === 3) q.forEach((pt, k) => S.wire(p[k], pt, 0.9, 0.07));
+    S.asset(o, { asset_id: `${d.node_id}-GT${i + 1}`, label: `Generator transformer ${i + 1}`, status: d.status, facts: { kv: `${kv}` }, open: null }, { pri: 1, text: i === 0 ? null : false });
+    txAt.push(new THREE.Vector3(x, 0, z));
+  }
+  const ctl = S.put("switchroom", x0 + 34, z0 + s * 20, { solid: true, scale: buildingScale(1.3), rot: dz < 0 ? 0 : Math.PI });
+  S.tag("Control room", null, new THREE.Vector3(x0 + 34, topOf(ctl) + 1, z0 + s * 20), { pri: 1 });
+  return { txAt, bays, gate: new THREE.Vector3(x0, 0, Zg + s * 8) };
+}
+// the generator's connection to its transformer: an isolated phase bus duct, low on steel legs
+function plantBus(S, from, to) {
+  const a = new THREE.Vector3(from.x, 5.5, from.z), b = new THREE.Vector3(to.x, 5.5, to.z);
+  pPipe(S, a, b, 0.9, PLANT.pipe);
+}
+// a unit's generator transformer, beside the unit, with its overhead connection up to a bay of the switchyard
+function plantGT(S, d, i, x, z, yard, rot = 0) {
+  const o = S.put("power_transformer", x, z, { sat: 1, solid: true, scale: 1.5, rot });
+  const q = (o?.userData.info?.bushings || []).map((p) => o.localToWorld(p.clone())), p = yard.bays[i % yard.bays.length];
+  if (p?.length === 3 && q.length === 3) q.forEach((pt, k) => S.wire(pt, p[k], 3.5, 0.07));
+  S.asset(o, { asset_id: `${d.node_id}-GT${i + 1}`, label: `Generator transformer ${i + 1}`, status: d.status, facts: { kv: `${d.kv || 330}` }, open: null },
+    { pri: 1, text: i === 0 ? null : false });
+  return o;
+}
+
+function plantGas(S, d, site, units) {
+  const cap = d.capacity_mw || 300, note = (d.note || "").toLowerCase();
+  const ccgt = /combined/.test(note) || (!/open cycle|peak/.test(note) && cap >= 700);
+  const yard = plantYard(S, d, -150, -70, units, -1, false), xs = Array.from({ length: units }, (_, i) => -30 + i * 44);
+  let main = null;
+  xs.forEach((x, i) => {
+    const gt = pBox(S, x, 10, 30, 11, 13, PLANT.wall, {});
+    plantGT(S, d, i, x - 17, -52, yard);
+    pBox(S, x, 23, 13, 12, 9, PLANT.wall2, { y: 5 });   // the air intake filter house, raised over the inlet
+    if (ccgt) {
+      pBox(S, x, -14, 15, 27, 26, PLANT.wall2);   // the heat recovery steam generator
+      pCyl(S, x, -34, 3.6, 3.2, 50, PLANT.stack);
+      S.tag(`Gas turbine ${i + 1} and its heat recovery boiler`, null, new THREE.Vector3(x, 33, -10), { pri: 1 });
+    } else {
+      pBox(S, x, -5, 9, 8, 10, PLANT.wall2, { y: 2 });   // the exhaust diffuser
+      pCyl(S, x, -14, 4.2, 3.8, 32, PLANT.stack);
+      S.tag(`Gas turbine ${i + 1}`, null, new THREE.Vector3(x, 15, 10), { pri: 1 });
+    }
+    plantBus(S, new THREE.Vector3(x - 17, 0, 12), new THREE.Vector3(x - 17, 0, -44));
+    if (i === 0) main = gt;
+  });
+  if (ccgt) {
+    const sx = xs.at(-1) + 58, sz = -6;   // the steam turbine hall beside the last block, along the row
+    const st = pBox(S, sx, sz, 30, 24, 60, PLANT.wall);
+    pBox(S, sx, sz, 32, 1.2, 62, PLANT.roof, { y: 24 });
+    S.tag("Steam turbine hall", null, new THREE.Vector3(sx, 28, sz), { pri: 2 });
+    // the air-cooled condenser: a deck of fans high on steel legs
+    const ax = sx + 70, az = -20;
+    pBox(S, ax, az, 66, 4, 44, PLANT.pipe, { y: 22 });
+    for (let i = 0; i < 4; i++) for (let j = 0; j < 3; j++) pCyl(S, ax - 24 + i * 16, az - 14 + j * 14, 5.5, 5.5, 1.2, PLANT.roof, { y: 26 });
+    for (const lx of [-30, 0, 30]) for (const lz of [-20, 20]) pCyl(S, ax + lx, az + lz, 0.9, 0.9, 22, PLANT.pipe);
+    S.tag("Air-cooled condenser", null, new THREE.Vector3(ax, 32, az), { pri: 1 });
+    main = st;
+  }
+  // the fuel gas compound: tanks and the pipe rack to the units
+  const fx = xs[0] - 10, fz = 88;
+  for (let i = 0; i < 3; i++) {
+    const t = new THREE.Mesh(new THREE.CylinderGeometry(2.6, 2.6, 16, 20), tsMat(PLANT.white));
+    t.rotation.z = Math.PI / 2; t.position.set(fx, pAt(S, fx, fz + i * 8, 3.2), fz + i * 8); S.own(t);
+  }
+  pPipe(S, new THREE.Vector3(fx, 4, fz - 2), new THREE.Vector3(fx, 4, 40), 0.5, PLANT.pipe);
+  S.tag("Fuel gas compound", null, new THREE.Vector3(fx, 9, fz + 8), { pri: 1 });
+  pBox(S, xs.at(-1) + 40, -70, 30, 8, 14, PLANT.white);   // administration and workshop, behind the units
+  S.asset(main, site, { pri: 3, text: `${d.title}: ${n0(cap)} MW, ${ccgt ? "combined cycle" : "open cycle"} gas` });
+  return { view: { target: new THREE.Vector3(-30, 10, -10), dist: 330, theta: 1.35, phi: 1.12, max: 720 }, fog: [380, 1050], gate: yard.gate };
+}
+
+function plantCoal(S, d, site, units) {
+  const cap = d.capacity_mw || 1400, n = Math.max(2, Math.min(4, units));
+  const yard = plantYard(S, d, -250, 120, n, -1, false), xs = Array.from({ length: n }, (_, i) => -90 + i * 56);
+  let main = null;
+  xs.forEach((x, i) => {
+    const b = pBox(S, x, -20, 42, 82, 40, PLANT.wall2);   // the boiler house
+    pBox(S, x, -20, 44, 1.5, 42, PLANT.roof, { y: 82 });
+    pBox(S, x, -76, 32, 26, 30, PLANT.wall);   // the precipitator
+    S.tag(`Unit ${i + 1} boiler`, null, new THREE.Vector3(x, 88, -20), { pri: 1 });
+    plantGT(S, d, i, x, 80, yard);
+    plantBus(S, new THREE.Vector3(x, 0, 62), new THREE.Vector3(x, 0, 74));
+    if (i === 0) main = b;
+  });
+  const w = n * 56, cx = xs[0] + (w - 56) / 2;
+  pBox(S, cx, 44, w, 40, 34, PLANT.wall);   // the turbine hall, the units side by side
+  pBox(S, cx, 44, w + 2, 1.5, 36, PLANT.roof, { y: 40 });
+  S.tag("Turbine hall", null, new THREE.Vector3(cx, 46, 44), { pri: 2 });
+  pCyl(S, cx, -122, 9, 6.5, 165, PLANT.stack);
+  S.tag("Chimney", null, new THREE.Vector3(cx, 172, -122), { pri: 2 });
+  const ct = Math.min(4, n);
+  for (let i = 0; i < ct; i++) pCoolingTower(S, 190 + (i % 2) * 105, -60 + Math.floor(i / 2) * 105, 44, 118, PLANT.concrete);
+  S.tag("Cooling towers", null, new THREE.Vector3(240, 126, -60), { pri: 2 });
+  // the coal yard: a long stockpile, the stacker-reclaimer and the conveyor up to the boilers
+  const pile = new THREE.Mesh(new THREE.SphereGeometry(1, 28, 14, 0, Math.PI * 2, 0, Math.PI / 2), tsMat(PLANT.coal));
+  pile.scale.set(120, 16, 34); pile.position.set(-60, pAt(S, -60, 190), 190); S.own(pile);
+  S.tag("Coal stockpile", null, new THREE.Vector3(-60, 22, 190), { pri: 1 });
+  pBox(S, 10, 190, 8, 14, 10, PLANT.pipe);
+  pPipe(S, new THREE.Vector3(10, 10, 182), new THREE.Vector3(xs[0], 60, -2), 1.6, PLANT.pipe);
+  S.asset(main, site, { pri: 3, text: `${d.title}: ${n0(cap)} MW, ${(d.fuel || "coal").toLowerCase()}` });
+  return { view: { target: new THREE.Vector3(10, 30, -10), dist: 560, theta: 1.32, phi: 1.1, max: 1100 }, fog: [600, 1600], gate: yard.gate };
+}
+
+function plantHydro(S, d, site, units) {
+  const cap = d.capacity_mw || 600, pumped = /pumped/i.test(d.fuel || ""), n = Math.max(2, Math.min(6, units));
+  const W = 150, crest = 92, zD = -150;
+  // the dam's wall across the valley, the reservoir behind it filling the valley, the penstocks down to the powerhouse
+  const wall = pBox(S, 0, zD, W * 2 + 260, crest, 22, PLANT.concrete);
+  pBox(S, 0, zD - 9, W * 2 + 260, 3, 6, PLANT.stack, { y: crest });
+  const res = new THREE.Mesh(new THREE.PlaneGeometry(W * 2 + 340, 1800), tsMat(PLANT.water));
+  res.rotation.x = -Math.PI / 2; res.position.set(0, crest - 5, zD - 912); res.receiveShadow = true; res.userData.own = true; R.world.add(res);
+  S.tag(pumped ? "Upper reservoir" : "Reservoir", null, new THREE.Vector3(0, crest + 6, zD - 220), { pri: 2 });
+  const ph = pBox(S, 0, 40, 26 * n, 24, 32, PLANT.wall);
+  pBox(S, 0, 40, 26 * n + 2, 1.4, 34, PLANT.roof, { y: 24 });
+  for (let i = 0; i < Math.min(4, n); i++) {
+    const x = -((Math.min(4, n) - 1) * 18) / 2 + i * 18;
+    pPipe(S, new THREE.Vector3(x, crest - 30, zD + 12), new THREE.Vector3(x, 10, 22), 2.6, PLANT.pipe);
+  }
+  S.tag("Penstocks", null, new THREE.Vector3(30, crest / 2, (zD + 22) / 2), { pri: 1 });
+  S.tag(`Powerhouse, ${n} ${pumped ? "pump-turbines" : "turbines"}`, null, new THREE.Vector3(0, 30, 40), { pri: 2 });
+  const tail = new THREE.Mesh(new THREE.PlaneGeometry(70, 900), tsMat(PLANT.water));
+  tail.rotation.x = -Math.PI / 2; tail.position.set(-120, 0.3, 500); tail.userData.own = true; R.world.add(tail);
+  if (pumped) S.tag("Lower reservoir", null, new THREE.Vector3(-120, 6, 260), { pri: 1 });
+  const yard = plantYard(S, d, 60, 175, Math.min(4, n), 1);   // on the valley floor below the powerhouse, its lines leaving downstream
+  plantBus(S, new THREE.Vector3(26 * n / 2, 0, 46), yard.txAt[0]);
+  S.asset(wall, site, { pri: 3, text: `${d.title}: ${n0(cap)} MW, ${pumped ? "pumped hydro" : "hydro"}` });
+  S.asset(ph, { ...site, label: "Powerhouse" }, { pri: 1, text: false });
+  return { view: { target: new THREE.Vector3(0, 40, -40), dist: 520, theta: 1.18, phi: 1.12, max: 1050 }, fog: [600, 1600], gate: yard.gate };
+}
+
+function plantWind(S, d, site) {
+  const cap = d.capacity_mw || 300, yard = plantYard(S, d, -40, 120, 1), spots = [];
+  const r = S.r;
+  for (let gx = -3; gx <= 3; gx++) for (let gz = -3; gz <= 0; gz++) {
+    const x = gx * 230 + (r() - 0.5) * 70, z = gz * 210 - 60 + (r() - 0.5) * 60;
+    if (Math.abs(x + 40) < 120 && z > 20) continue;
+    spots.push([x, z]);
+  }
+  spots.forEach(([x, z], i) => {
+    const H = 92, y0 = S.gy(x, z);
+    pCyl(S, x, z, 2.9, 1.8, H, PLANT.blade, { seg: 20 });
+    const nac = new THREE.Group(); nac.position.set(x, y0 + H, z); R.world.add(nac);
+    const body = new THREE.Mesh(new THREE.BoxGeometry(4.6, 4.4, 12), tsMat(PLANT.blade)); body.position.set(0, 1.4, -2); body.userData.own = true; nac.add(body);
+    const rotor = new THREE.Group(); rotor.position.set(0, 1.4, 4.8); nac.add(rotor);
+    const hub = new THREE.Mesh(new THREE.SphereGeometry(2.1, 16, 12), tsMat(PLANT.blade)); hub.userData.own = true; rotor.add(hub);
+    for (let k = 0; k < 3; k++) {
+      const bl = new THREE.Mesh(new THREE.BoxGeometry(2.6, 56, 0.7).translate(0, 28 + 1.5, 0), tsMat(PLANT.blade));
+      bl.rotation.z = (k * Math.PI * 2) / 3; bl.userData.own = true; rotor.add(bl);
+    }
+    for (const m of [body, hub, ...rotor.children]) { m.castShadow = true; m.receiveShadow = true; }
+    const ph = r() * 6.28, sp = 0.9 + r() * 0.3;
+    S.anim.push((t) => { rotor.rotation.z = ph + t * sp; });
+    nac.updateMatrixWorld(true);
+    if (i === Math.floor(spots.length / 2)) S.asset(body, site, { pri: 3, tagY: y0 + H + 34, text: `${d.title}: ${n0(cap)} MW wind farm, ${spots.length} of its turbines shown` });
+  });
+  // the access tracks between the turbine rows
+  for (let gz = -3; gz <= 0; gz++) S.strip("dirt", -760, gz * 210 - 64, 760, gz * 210 - 56, 0.06, 6);
+  return { view: { target: new THREE.Vector3(-20, 40, -200), dist: 760, theta: 1.4, phi: 1.12, max: 1400 }, fog: [800, 2100], gate: yard.gate, big: true };
+}
+
+function plantSolar(S, d, site) {
+  const cap = d.capacity_mw || 300, yard = plantYard(S, d, 340, -60, 1), rows = [];   // beside the panel blocks, its line clear of them
+  const tilt = 0.42;
+  for (const bx of [-130, 130]) for (const bz of [-210, -20]) {
+    for (let k = 0; k < 18; k++) {
+      const z = bz - 80 + k * 9;
+      rows.push(new THREE.BoxGeometry(230, 0.18, 4.4).rotateX(-tilt).translate(bx, 2.2, z));
+      rows.push(new THREE.BoxGeometry(230, 0.3, 0.3).translate(bx, 1.1, z + 1.2));
+    }
+  }
+  const m = new THREE.Mesh(mergeGeometries(rows), tsMat(PLANT.panel)); S.own(m);
+  for (const bx of [-130, 130]) for (const bz of [-210, -20]) pBox(S, bx, bz + 85, 7, 3, 2.8, PLANT.white);   // the inverter stations
+  S.strip("dirt", -260, -116, 260, -108, 0.06, 6); S.strip("dirt", -4, -310, 4, 80, 0.06, 6);
+  S.asset(m, site, { pri: 3, tagY: 14, text: `${d.title}: ${n0(cap)} MW solar farm` });
+  S.tag("Inverter stations", null, new THREE.Vector3(130, 8, -125), { pri: 1 });
+  return { view: { target: new THREE.Vector3(0, 0, -60), dist: 560, theta: 1.4, phi: 1.02, max: 1100 }, fog: [600, 1600], gate: yard.gate, big: true };
+}
+
+function plantBattery(S, d, site) {
+  const cap = d.capacity_mw || 300, yard = plantYard(S, d, -150, -20, 2), n = Math.max(16, Math.min(80, Math.round(cap / 12)));
+  const per = 8, rows = Math.ceil(n / per);
+  let first = null;
+  for (let i = 0; i < n; i++) {
+    const row = Math.floor(i / per), col = i % per, x = -20 + col * 17, z = -60 + row * 11;
+    const c = pBox(S, x, z, 12.2, 2.9, 2.44, PLANT.white);
+    pBox(S, x - 4, z, 2.2, 0.9, 1.6, PLANT.pipe, { y: 2.9 });   // its cooling unit
+    if (col % 2 === 1) pBox(S, x + 8.5, z, 2.8, 2.4, 2.4, PLANT.dark);   // the inverter between each pair
+    if (!first) first = c;
+  }
+  S.asset(first, site, { pri: 3, tagY: 12, text: `${d.title}: ${n0(cap)} MW battery, ${n} containers` });
+  S.tag("Battery containers and inverters", null, new THREE.Vector3(40, 8, -60 + rows * 5), { pri: 1 });
+  return { view: { target: new THREE.Vector3(-30, 3, -30), dist: 250, theta: 1.36, phi: 1.08, max: 560 }, fog: [300, 900], gate: yard.gate };
+}
+
+async function buildPlant(S) {
+  const d = S.d, fuel = (d.fuel || "").toLowerCase(), cap = d.capacity_mw || 300;
+  const kind = /coal/.test(fuel) ? "coal" : /hydro/.test(fuel) ? "hydro" : /wind/.test(fuel) ? "wind" : /solar/.test(fuel) ? "solar" : /battery/.test(fuel) ? "battery" : "gas";
+  const units = { gas: Math.max(1, Math.min(4, Math.round(cap / 200))), coal: Math.round(cap / 660), hydro: Math.round(cap / 150) }[kind] || 1;
+  const site = { asset_id: d.node_id, label: d.title, status: d.status || "green", facts: d.facts || {}, open: null };
+  if (kind === "wind") S.gy = (x, z) => 16 * Math.sin(x * 0.0055 + 0.7) * Math.cos(z * 0.0048) + 8 * Math.sin(x * 0.012 - z * 0.009) + 6;
+  if (kind === "hydro") S.gy = (x, z) => { const a = Math.abs(x); return 150 * THREE.MathUtils.smoothstep(a, 150, 330) * (z < -140 ? 1 : 0.55 + 0.45 * THREE.MathUtils.smoothstep(-z, -200, 140)) + 3 * Math.sin(x * 0.03 + z * 0.02); };
+  S.bounds = [-520, -420, 520, 320];
+  S.ground(kind === "coal" ? "dirt" : "grass", 3000, !(kind === "wind" || kind === "hydro"));
+  const out = { gas: plantGas, coal: plantCoal, hydro: plantHydro, wind: plantWind, solar: plantSolar, battery: plantBattery }[kind](S, d, site, units);
+  S.edge = out.big ? [0, -120, 900, 760] : [0, -40, 620, 520];
+  // trees round the site (gum country), and the operator's ute at the switchyard gate
+  const r = S.r;
+  for (let i = 0, tries = 0; i < 40 && tries < 900; tries++) {
+    const a = r() * Math.PI * 2, rr = (out.big ? 520 : 330) + r() * 200, x = Math.cos(a) * rr, z = Math.sin(a) * rr * 0.85;
+    S.put(r() < 0.7 ? "gum_tree_tall" : "street_tree", x, z, { rot: r() * 6, scale: 0.8 + r() * 0.5, solid: 3 }); i++;
+  }
+  S.put("network_ute", out.gate.x + 6, out.gate.z + 4, { rot: -0.3, tint: COL[d.status] || COL.green, solid: true, scale: 1.3 });
+  S.crew = 1.3;
+  S.start = out.gate.clone();
+  S.view = out.view;
+  S.fog = out.fog;
 }
 
 async function buildEstate(S) {
@@ -1078,6 +1405,7 @@ function hero() {
   return HERO;
 }
 async function addHero(S) {
+  if (PHOTO) return;   // nobody in the picture
   const H = await hero(); if (!H) return;
   const o = SkeletonUtils.clone(H.base.scene);
   o.traverse((m) => { if (m.isMesh) { m.material = ink(m.material, 1); m.castShadow = true; m.frustumCulled = false; } });
@@ -1202,13 +1530,15 @@ function say(S, text, item) {   // the answer is held until he has arrived
 function bubble(S, text, item) {
   if (!S.bub) { S.bub = h("div", { class: "s3-bubble" }); S.wrap.append(S.bub); }
   S.bub.innerHTML = ""; S.bub.append(h("span", {}, text));
-  if (item?.open) S.bub.append(h("a", { href: "#", onclick: (e) => { e.preventDefault(); openAsset(item.open, true); } }, "Open the asset details"));
+  if (item?.open) S.bub.append(h("a", { href: "#", onclick: (e) => { e.preventDefault(); openAsset(item.open, true); } }, "Open the asset details"),
+    h("a", { href: "#", onclick: (e) => { e.preventDefault(); open360(item.open); } }, "Asset 360"));
   S.bub.classList.remove("on"); void S.bub.offsetWidth; S.bub.classList.add("on");
 }
 
 // ---------------------------------------------------------------- render loop, tags, picking
 function renderInk() {
   const { r, scene, camera, normalMat, nrmT, composer } = R;
+  if (PHOTO) { R.outline.enabled = false; composer.render(); return; }   // a photograph: no ink lines
   const hidden = [];
   R.world.traverse((o) => { if (o.userData.noInk && o.visible) { o.visible = false; hidden.push(o); } });
   const bg = scene.background; scene.background = null; scene.overrideMaterial = normalMat;
@@ -1225,10 +1555,12 @@ function placeTags(S) {
     _v.copy(t.pos).project(R.camera);
     const x = (_v.x * 0.5 + 0.5) * w, y = (-_v.y * 0.5 + 0.5) * hh;
     if (!t.w) { t.w = t.el.offsetWidth; t.h = t.el.offsetHeight; }
-    const box = [x - t.w / 2 - 3, y - t.h - 3, x + t.w / 2 + 3, y + 3];
-    const off = _v.z > 1 || x < -40 || x > w + 40 || y < -20 || y > hh + 40;
+    // a label is never cut by the edge of the stage: it shows only while what it names is in view, and near an edge it moves in to fit
+    const off = _v.z > 1 || x < 0 || x > w || y < 0 || y > hh;
+    const lx = Math.min(Math.max(x - t.w / 2, 4), w - t.w - 4), ty = Math.min(Math.max(y - t.h, 4), hh - t.h - 4);
+    const box = [lx - 3, ty - 3, lx + t.w + 3, ty + t.h + 3];
     const clash = taken.some((b) => !(box[2] < b[0] || box[0] > b[2] || box[3] < b[1] || box[1] > b[3]));
-    t.el.style.transform = `translate(${x - t.w / 2}px, ${y - t.h}px)`;
+    t.el.style.transform = `translate(${lx}px, ${ty}px)`;
     t.el.classList.toggle("hid", off || clash);
     if (!off && !clash) taken.push(box);
   }
@@ -1240,18 +1572,32 @@ function placeTags(S) {
 function loop() {
   R.raf = requestAnimationFrame(loop);
   const S = R.S;
-  if (!S || !R.r.domElement.isConnected) { cancelAnimationFrame(R.raf); R.raf = 0; return; }
+  if (!S || !R.r.domElement.isConnected) { cancelAnimationFrame(R.raf); R.raf = 0; R.zoom?.destroy(); R.zoom = null; return; }
+  if (R.paused) { R.clock.getDelta(); return; }   // the zoom out covers the stage: nothing to draw
   const dt = Math.min(0.05, R.clock.getDelta()), t = R.clock.elapsedTime;
-  R.controls.update();
+  const now = performance.now();
+  R.lastFrame = now;
+  // (a step that throws is let go and the frame still draws: one fault must not freeze the view on its last picture)
+  if (R.fogFly) { try { R.fogFly(now); } catch (e) { fault(S, "haze", e); R.fogFly = null; setFog(S, 0); } }
+  if (R.fly) { try { R.fly(now); } catch (e) { fault(S, "camera", e); R.fly = null; R.controls.enabled = true; } }   // a flight moves the camera
+  else R.controls.update();                                                                                      // itself: the controls would pull against it
+  edgeFog(S);
+  watchHaze(S, now);
   const [x0, z0, x1, z1] = S.bounds, tg = R.controls.target;   // keep the view over the site
   tg.x = THREE.MathUtils.clamp(tg.x, x0 * 0.8, x1 * 0.8); tg.z = THREE.MathUtils.clamp(tg.z, z0 * 0.8, z1 * 0.8);
   R.outline.uniforms.view.value = R.camera.position.distanceTo(tg);
   R.outline.uniforms.projInv.value.copy(R.camera.projectionMatrixInverse); R.outline.uniforms.camWorld.value.copy(R.camera.matrixWorld);
-  for (const f of S.anim) f(t);
-  updateHero(S, dt);
-  renderInk();
+  for (let i = 0; i < S.anim.length; i++) { try { S.anim[i](t); } catch (e) { fault(S, "animation", e); S.anim.splice(i--, 1); } }
+  try { updateHero(S, dt); } catch (e) { fault(S, "lineworker", e); if (S.hero) { R.world.remove(S.hero.o); S.hero = null; } }
+  try { renderInk(); } catch (e) { fault(S, "drawing", e); }
+  if (R.next.length) {   // what waits on this frame (it is on the screen with it)
+    const q = R.next; R.next = [];
+    q.forEach((f) => { try { f(); } catch (e) { fault(S, "after the frame", e); } });
+  }
   placeTags(S);
 }
+// run f right after the next frame is drawn, in the same task: whatever it changes on the page shows in the same frame as the drawing
+const afterFrame = (f) => { R.next.push(f); };
 function resize(wrap) {
   const w = wrap.clientWidth, hh = wrap.clientHeight; if (!w || !hh) return;
   R.r.setSize(w, hh, false); R.camera.aspect = w / hh; R.camera.updateProjectionMatrix();
@@ -1274,32 +1620,268 @@ export async function show(view, kind, id) {
   wrap.append(ld);
   if (R.ro) R.ro.disconnect();
   R.ro = new ResizeObserver(() => resize(wrap)); R.ro.observe(wrap); resize(wrap);
-  R.S = null; clearWorld();
+  R.S = null; clearWorld(); PID.panel?.remove(); PID.panel = null; PID.tags = []; PID.marks = [];
+  R.zoom?.destroy(); R.zoom = null; R.paused = false; R.fly = null; R.fogFly = null; R.controls.enabled = true; R.zoomBusy = false; R.fogK = 0;
+  R.outline.uniforms.fogK.value = 0; HAZE_K.value = 0;
   const [d] = await Promise.all([api(`/api/scene/${kind}/${encodeURIComponent(id || "ZS-KNV")}`), SITES ? null : api("/api/scene-sites").then((s) => { SITES = s; })]);
   siteList(side, d, kind, id);
   const names = needs(d), T = {};
   (await Promise.all(names.map(model))).forEach((t, i) => { T[names[i]] = t; });
   if (!wrap.isConnected) return;
   const S = new Site(d, T, wrap);
-  await ({ zone: buildZone, transmission: buildTransmission, street: buildStreet, rural: buildRural, estate: buildEstate }[d.kind] || buildZone)(S);
+  await ({ zone: buildZone, transmission: buildTransmission, street: buildStreet, rural: buildRural, estate: buildEstate, plant: buildPlant }[d.kind] || buildZone)(S);
   // sun and shadow box sized to the site, haze beyond it
   const [x0, z0, x1, z1] = S.bounds, ext = Math.max(x1 - x0, z1 - z0) / 2 + 20, sc = R.sun.shadow.camera;
   sc.left = -ext; sc.right = ext; sc.top = ext; sc.bottom = -ext; sc.near = 1; sc.far = 600; sc.updateProjectionMatrix();
   R.sun.position.set((x0 + x1) / 2 - 120, 118, (z0 + z1) / 2 + 95);   // a lowish afternoon sun: long, graphic shadows
   R.sun.target.position.set((x0 + x1) / 2, 0, (z0 + z1) / 2);
   [R.scene.fog.near, R.scene.fog.far] = S.fog || [ext * 0.85, ext * 3.1];
+  S.fogBase = [R.scene.fog.near, R.scene.fog.far];
+  R.outline.uniforms.fogNear.value = R.scene.fog.near; R.outline.uniforms.fogFar.value = R.scene.fog.far;
   EDGE.c.value.set(S.edge[0], S.edge[1]); EDGE.r.value.set(S.edge[2], S.edge[3]);
   const v = S.view, c = R.camera;
   R.controls.target.copy(v.target);
-  c.position.set(v.target.x + v.dist * Math.sin(v.phi) * Math.cos(v.theta), v.target.y + v.dist * Math.cos(v.phi), v.target.z + v.dist * Math.sin(v.phi) * Math.sin(v.theta));
+  c.position.copy(openAt(v));
   c.lookAt(v.target); R.controls.maxDistance = v.max || v.dist * 2.0; R.controls.update();
   hudChips(hud, d);
   await addHero(S);
   if (!wrap.isConnected) return;
   ld.remove();
-  R.S = S;
+  R.S = S; R.lastFrame = performance.now();   // (the drawing guard counts from here)
   picking(S);
+  zoomWheel(S, wrap);
+  prefetch(d.zoom?.kind, d.zoom?.id);   // the zoom out's layers load in the background, so zooming out never waits for them
+  const dsc = window.__descend;
+  if (dsc && !dsc.lidar && performance.now() - dsc.at < 30000) {   // a site picked on the map: under the haze that covered the way here,
+    window.__descend = null;                                       // the site is all haze too; the drone comes down through it
+    descend(S);
+    afterFrame(() => {   // the route's haze goes once the site's own is on the screen under it (a short fade, should the two greys differ)
+      const c = readHaze(), cover = dsc.haze;
+      if (c) cover.colour(c);
+      cover.to(0, 160).then(() => cover.remove());
+    });
+  }
   if (!R.raf) { R.clock.getDelta(); loop(); }
+}
+
+// ---------------------------------------------------------------- zoom out: the site hands over to the network around it
+// The site already fades into its haze beyond the yard. Zooming out past the furthest view (a pinch or a two-finger scroll on a
+// trackpad, a wheel, or the Zoom out button) the camera rises and that haze closes in, the ink and the labels going with it, until the
+// view is all haze; the map is laid under the same haze and comes out of it, the gesture still zooming it out. Near the furthest view the
+// haze already thickens a little. Coming back (the map zoomed in on the site, its Back button, or a site picked on the map) the map hazes
+// over, and the camera drops from high over the site, at an angle, the site coming out of the haze as it comes down, as a drone does.
+const SPH = new THREE.Spherical();
+// where the camera stands for a site's opening view; and that view as the flights count it, a spherical about the target (they measure
+// the compass angle from another axis, so a flight given the view's own angle landed facing another way)
+function openAt(v) {
+  return new THREE.Vector3(v.target.x + v.dist * Math.sin(v.phi) * Math.cos(v.theta), v.target.y + v.dist * Math.cos(v.phi), v.target.z + v.dist * Math.sin(v.phi) * Math.sin(v.theta));
+}
+function openSph(v) { return new THREE.Spherical().setFromVector3(openAt(v).sub(v.target)); }
+function camFly(to, ms, done, curve = "inout") {
+  const c = R.camera, tg = R.controls.target, from = new THREE.Spherical().setFromVector3(c.position.clone().sub(tg));
+  const t0 = performance.now();
+  const ease = curve === "out" ? (k) => 1 - (1 - k) ** 3 : (k) => (k < 0.5 ? 2 * k * k : 1 - (-2 * k + 2) ** 2 / 2);
+  let dt = (to.theta ?? from.theta) - from.theta;
+  dt = Math.atan2(Math.sin(dt), Math.cos(dt));   // the short way round
+  calm();
+  return new Promise((ok) => {
+    R.fly = (now) => {
+      const k = Math.min(1, (now - t0) / ms), e = ease(k);
+      SPH.set(from.radius + (to.r - from.radius) * e, from.phi + ((to.phi ?? from.phi) - from.phi) * e, from.theta + dt * e);
+      c.position.setFromSpherical(SPH).add(tg); c.lookAt(tg);
+      if (k >= 1) { R.fly = null; calm(); done?.(); ok(); }
+    };
+  });
+}
+// the orbit controls keep the last gesture's momentum and damp it out over the next frames; while the camera flies (and when it lands)
+// that momentum would pull against the flight, so it is dropped
+function calm() { const o = R.controls; o._sphericalDelta?.set(0, 0, 0); o._panOffset?.set(0, 0, 0); if (o._scale !== undefined) o._scale = 1; }
+// the site's haze: k 0 is its own (S.fogBase), 1 is all haze; the ink and the labels thin with it
+function setFog(S, k) {
+  k = Math.max(0, Math.min(1, k));
+  const [n0, f0] = S.fogBase || [150, 560], f = R.scene.fog;
+  // the fog's end closes in faster than its start, and the start is held short of the end: a fog that starts past its end reads as
+  // no fog at all (the site showed through a hole in the haze just before it was all haze)
+  f.far = Math.max(0.6, f0 * (1 - k) ** 1.6);
+  f.near = Math.min(n0 * (1 - k), f.far * 0.6);
+  R.outline.uniforms.fogK.value = k; R.outline.uniforms.fogNear.value = f.near; R.outline.uniforms.fogFar.value = f.far;
+  HAZE_K.value = k;
+  // the labels go into the haze with the site under them (the fog at the site's middle), not ahead of it
+  const at = THREE.MathUtils.smoothstep(R.camera.position.distanceTo(R.controls.target), f.near, f.far);
+  S.wrap.style.setProperty("--fog", Math.max(k, at * Math.min(1, k * 10)).toFixed(3));
+  R.fogK = k;
+}
+function fogTo(S, k1, ms, curve = "inout") {
+  const k0 = R.fogK || 0, t0 = performance.now();
+  const ease = curve === "out" ? (k) => 1 - (1 - k) ** 3 : (k) => (k < 0.5 ? 2 * k * k : 1 - (-2 * k + 2) ** 2 / 2);
+  return new Promise((ok) => {
+    R.fogFly = (now) => {
+      const k = Math.min(1, (now - t0) / ms);
+      setFog(S, k0 + (k1 - k0) * ease(k));
+      if (k >= 1) { R.fogFly = null; ok(); }
+    };
+  });
+}
+// The view is never left in its haze. Should it sit in haze with nothing under way (no flight, no fog moving, no zoom out open or opening)
+// for a couple of seconds, it comes back out; should a zoom out stay opening with no map for long, it is let go. Either is logged with how the
+// view stood (to the app's log), as it means a hand-over went wrong somewhere.
+function watchHaze(S, now) {
+  const idle = !R.fly && !R.fogFly && !R.zoom && !R.zoomBusy;
+  if (idle && (R.fogK || 0) > 0.6) {
+    R.hazeSince ||= now;
+    if (now - R.hazeSince > 2500) { R.hazeSince = 0; tell("haze_recovered", S); fogTo(S, 0, 900); }
+  } else R.hazeSince = 0;
+  if (R.zoomBusy && !S.wrap.querySelector(".zm-over")) {
+    R.busySince ||= now;
+    if (now - R.busySince > 25000) {
+      R.busySince = 0; tell("zoom_out_released", S);
+      R.zoomBusy = false; R.controls.enabled = true; R.controls.maxDistance = S.view.max || S.view.dist * 2;
+      const e = openSph(S.view); camFly({ r: e.radius, phi: e.phi, theta: e.theta }, 900); fogTo(S, 0, 900);
+    }
+  } else R.busySince = 0;
+}
+// a step of a frame that threw: in the console, and in the app's log (the first three a site)
+function fault(S, step, e) {
+  console.error(e);
+  if ((S.faults = (S.faults || 0) + 1) <= 3)
+    tell("frame_fault", S, { step, message: String(e?.message || e).slice(0, 200), stack: String(e?.stack || "").split("\n").slice(1, 4).map((x) => x.trim()).join(" < ").slice(0, 500) });
+}
+// the site back from under a map that has gone without the page moving on: what is left of the map goes, the haze over the way here
+// clears, and the drone comes down into the site
+function unstrand(S) {
+  S.wrap.querySelectorAll(".zm-over").forEach((o) => o.remove());
+  const dsc = window.__descend;
+  if (dsc?.haze && !dsc.lidar) { window.__descend = null; dsc.haze.to(0, 300).then(() => dsc.haze.remove()); }
+  R.zoom = null; R.zoomBusy = false; R.paused = false; R.lastFrame = performance.now(); R.clock.getDelta();
+  descend(S);
+  if (!R.raf) loop();
+}
+function tell(event, S, extra = {}) {
+  if ((R.told = (R.told || 0) + 1) > 40) return;   // (a page that keeps tripping a guard does not flood the log)
+  const st = { event, ...extra, scene: S.d?.title, hash: location.hash, fogK: R.fogK, fly: !!R.fly, fogFly: !!R.fogFly, zoom: !!R.zoom, busy: !!R.zoomBusy, paused: !!R.paused,
+    dist: Math.round(R.camera.position.distanceTo(R.controls.target)), near: R.scene.fog.near, far: R.scene.fog.far, dpr: devicePixelRatio, ua: navigator.userAgent.slice(0, 80) };
+  console.warn("3D view:", st);
+  try { navigator.sendBeacon?.("/api/client/log", new Blob([JSON.stringify(st)], { type: "application/json" })); } catch (e) { /* the log is best effort */ }
+}
+// the colour at the middle of the frame just drawn, as it is on the screen (read in the same task as the drawing: after it the frame is
+// gone from the canvas); with the view all haze, that is the haze's own colour after the tone mapping
+function readHaze() {
+  const cv = R.r.domElement, g = R.px || (R.px = Object.assign(document.createElement("canvas"), { width: 1, height: 1 }).getContext("2d", { willReadFrequently: true }));
+  try {
+    g.clearRect(0, 0, 1, 1);
+    g.drawImage(cv, cv.width >> 1, cv.height >> 1, 1, 1, 0, 0, 1, 1);
+    const [r, gr, b, a] = g.getImageData(0, 0, 1, 1).data;
+    return a > 250 ? `rgb(${r}, ${gr}, ${b})` : null;
+  } catch (e) { return null; }
+}
+// a wheel event as the orbit controls read it (a pinch counts ten times its delta), positive when zooming out
+const wheelOut = (e) => e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 100 : 1) * (e.ctrlKey ? 10 : 1);
+function zoomWheel(S, wrap) {
+  let acc = 0, quiet = 0;
+  const atMax = () => R.camera.position.distanceTo(R.controls.target) >= R.controls.maxDistance * 0.985;
+  const push = (amount) => {
+    if (R.S !== S || R.zoom || R.zoomBusy || R.fly || !S.d?.zoom) return;
+    if (amount <= 0 || !atMax()) { acc = 0; return; }
+    acc += amount;
+    clearTimeout(quiet); quiet = setTimeout(() => { acc = 0; }, 350);
+    if (acc >= 60) { acc = 0; zoomOut("gesture"); }   // a short push past the furthest view is enough: no long scroll to get through
+  };
+  const el = R.r.domElement;
+  el.addEventListener("wheel", (e) => push(wheelOut(e)), { passive: true });
+  // a label that can be clicked lies over the drawing and would keep the wheel to itself: a scroll or a pinch over it is passed on to the
+  // view, which zooms (and hands over to the zoom out past its furthest view) as it does anywhere else; a click still opens the label
+  wrap.addEventListener("wheel", (e) => {
+    if (e.target === el || !e.target.closest?.(".s3-tag, .s3-bubble")) return;
+    e.preventDefault();
+    el.dispatchEvent(new WheelEvent("wheel", e));
+  }, { passive: false });
+  // Safari reads a trackpad pinch as gesture events, which the orbit controls ignore: the pinch moves the camera here, the same way
+  let g = null;
+  el.addEventListener("gesturestart", (e) => { e.preventDefault(); g = { r: R.camera.position.distanceTo(R.controls.target) }; });
+  el.addEventListener("gesturechange", (e) => {
+    e.preventDefault();
+    if (!g || R.zoom || R.fly) return;
+    const want = g.r / Math.max(0.05, e.scale), max = R.controls.maxDistance, tg = R.controls.target;
+    const off = R.camera.position.clone().sub(tg).setLength(Math.min(max, Math.max(R.controls.minDistance, want)));
+    R.camera.position.copy(tg).add(off);
+    if (want > max * 1.04) push(200);
+  });
+  el.addEventListener("gestureend", (e) => { e.preventDefault(); g = null; });
+}
+// near the furthest view the haze thickens a little (a sign there is more beyond); it thins again closer in
+function edgeFog(S) {
+  if (R.zoom || R.zoomBusy || R.fly || R.fogFly || !S.d?.zoom) return;
+  const d = R.camera.position.distanceTo(R.controls.target), max = R.controls.maxDistance;
+  const k = Math.max(0, Math.min(1, (d - max * 0.72) / (max * 0.28))) * 0.38;
+  if (Math.abs((R.fogK || 0) - k) > 0.002) setFog(S, k);
+}
+async function zoomOut(trigger = "button") {
+  const S = R.S, d = S?.d;
+  if (!S || R.zoom || R.zoomBusy || !d?.zoom) return;
+  R.zoomBusy = true;
+  const wrap = R.r.domElement.parentElement, back = R.controls.maxDistance;
+  R.controls.enabled = false;
+  R.controls.maxDistance = back * 1.9;
+  // the haze closes in as the camera rises, until the view is all haze (the view rests only once both are done: a flight left half way
+  // would hold the camera when it comes back)
+  await Promise.all([camFly({ r: back * 1.7, phi: 0.3 }, 900), fogTo(S, 1, 860)]);
+  if (R.S !== S) return;
+  const haze = await new Promise((ok) => { afterFrame(() => ok(readHaze())); setTimeout(() => ok(null), 400); });   // the haze as it shows
+  // the map is laid under the same haze (nothing to see change while it is built), then comes out of it
+  const over = h("div", { class: "zm-over", style: "opacity:1;transition:none" });
+  wrap.append(over);
+  let zoom;
+  try {
+    zoom = await mountZoom(over, { kind: d.zoom.kind, id: d.zoom.id, footprint: d.footprint, lat: d.anchor?.lat, lon: d.anchor?.lon,
+      handover: trigger === "button", hazed: true, haze: haze || undefined, caption: d.title, hereLabel: "the site in 3D", backLabel: "Back into the 3D view", backTo: "3D view",
+      route: location.hash,   // this view's own address: picked on the map, it lands back here
+      onBack: (o) => zoomIn(o), onLeave: () => { R.zoom?.destroy(); R.zoom = null; } });
+  } catch (e) {   // the network around the site could not load: back down to the site, out of the haze, and say why
+    over.remove();
+    if (R.S === S) {
+      await Promise.all([camFly({ r: back * 0.97 }, 700), fogTo(S, 0, 700)]);
+      R.controls.maxDistance = back; R.controls.enabled = true;
+    }
+    R.zoomBusy = false;
+    toast(`${e.message} Please try again.`, "red");
+    return;
+  }
+  R.zoomBusy = false;
+  if (R.S !== S || !over.isConnected) { zoom.destroy(); over.remove(); return; }
+  R.zoom = zoom; R.zoomBack = back;
+  over.classList.add("on");
+  R.paused = true;
+}
+function zoomIn(o = {}) {
+  const S = R.S, zoom = R.zoom;
+  if (!S || !zoom || R.zoomBusy) return;
+  R.zoomBusy = true; R.zoom = null;
+  const over = zoom.root.parentElement;
+  return zoom.hazeTo(1, 600 * (1 - (o.p || 0)) + 60).then(() => {   // the map hazes over (from wherever its haze has got to)
+    R.paused = false; R.lastFrame = performance.now();
+    const down = descend(S);   // the camera high over the site, all haze
+    // the map goes in the frame the site's haze is first drawn under it (the stage held an older picture while the map covered it)
+    const off = () => { zoom.destroy(); over.remove(); };
+    afterFrame(off); setTimeout(off, 500);
+    return down;
+  }).then(() => { R.zoomBusy = false; });
+}
+// the drone comes down: from high over the site, turned a little and looking down at an angle, to the site's opening view, the site
+// coming out of the haze on the way down
+function descend(S) {
+  const v = S.view, c = R.camera, tg = R.controls.target;
+  tg.copy(v.target);
+  const top = (v.max || v.dist * 2) * 1.4;
+  R.controls.enabled = false;
+  R.controls.maxDistance = top * 1.05;
+  setFog(S, 1);
+  const end = openSph(v);   // it lands on the site's opening view
+  SPH.set(top, 0.32, end.theta + 0.75);
+  c.position.setFromSpherical(SPH).add(tg); c.lookAt(tg);
+  return new Promise((ok) => {
+    camFly({ r: end.radius, phi: end.phi, theta: end.theta }, 2700, () => { R.controls.maxDistance = v.max || v.dist * 2.0; R.controls.enabled = true; ok(); }, "out");
+    fogTo(S, 0, 2300, "out");
+  });
 }
 
 function picking(S) {
@@ -1311,6 +1893,7 @@ function picking(S) {
   el.onpointermove = (e) => { el.style.cursor = pick(e) ? "pointer" : "grab"; };
   el.onclick = (e) => {
     if (down && Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 5) return;   // that was a drag
+    if (S.placing) { S.placing(e); return; }   // placing a P&ID item by hand: this click says where
     const o = pick(e);
     if (o) visit(o.userData.item, o.userData.root); else if (S.bub) { S.bub.classList.remove("on"); S.sel = null; }
   };
@@ -1325,13 +1908,125 @@ function hudChips(hud, d) {
   if (d.kind === "zone") out.push(chip(`${d.transformers.length} ${d.transformers.length === 1 ? "transformer" : "transformers"}, ${d.feeders.length} ${d.feeders.length === 1 ? "feeder" : "feeders"}`));
   if (d.kind === "transmission") {
     const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
-    out.push(chip(`${plural(d.transformers.length, "transformer")}, ${plural(d.circuits.length, "outgoing circuit")}, ${plural(d.incoming.length, "incoming 132 kV circuit")}`));
+    out.push(chip(d.site_kind === "grid" ? plural(d.transformers.length, "transformer")
+      : `${plural(d.transformers.length, "transformer")}, ${plural(d.circuits.length, "outgoing circuit")}, ${plural(d.incoming.length, (d.facts?.kv || 132) > 132 ? `incoming ${d.facts.kv} kV line` : "incoming 132 kV circuit")}`));
   }
+  if (d.kind === "plant") {   // another company's power station: what it is and whose
+    out.push(chip(`${n0(d.capacity_mw)} MW, ${(d.fuel || "").toLowerCase()}${d.operator ? `, ${d.operator}` : ""}`));
+    if (d.status_label && d.status_label !== "Operational") out.push(chip(d.status_label, "amber"));
+  }
+  if (d.kind === "transmission" && d.site_kind === "grid" && d.operator) out.push(chip(`${d.operator}${d.facts?.lines ? `, ${d.facts.lines} ${d.facts.lines === 1 ? "line" : "lines"}` : ""}`));
   if (d.kind === "rural") out.push(chip(`Fire danger today: ${d.fire_rating_label}${d.fire_district ? ` (${d.fire_district})` : ""}`, { EXTREME: "red", CATASTROPHIC: "red", HIGH: "amber" }[d.fire_rating] || ""));
   if (d.outage) out.push(chip(`Fault from ${d.outage.cause_label}: ${n0(d.outage.customers_off)} ${d.outage.customers_off === 1 ? "customer" : "customers"} off supply`, "red"));
   const tripped = (d.feeders || []).filter((f) => f.tripped);
   if (tripped.length) out.push(chip(`Tripped now: ${tripped.map((f) => f.asset_id).join(", ")}`, "red"));
+  const site = d.kind === "zone" ? d.zs_id || d.asset_id : d.kind === "transmission" && !d.site_kind ? d.ts_id : null;   // a bulk supply point or a grid node is another company's
+  if (site) out.push(h("button", { class: "btn small primary", type: "button", title: "The site's engineering view", onclick: () => open360(site) }, "Site 360"),
+    h("button", { class: "btn small", type: "button", title: "Load a P&ID from the volume and merge it onto the 3D models", onclick: () => pidPanel(site) }, "Merge a P&ID"));
+  if (d.zoom) out.push(h("button", { class: "btn small", type: "button", title: "Zoom out to see how this site connects into the network, up to the national grid",
+    onclick: () => zoomOut() }, "Zoom out"));
   hud.append(...out, h("span", { style: "flex:1" }), h("a", { class: "btn small", href: "#/map" }, "Back to the map"));
+}
+
+// ---------------------------------------------------------------- P&ID merge: a P&ID from the volume, merged onto the 3D models
+// The merge itself is the server's (engineering.py): it reads the DEXPI export, finds which register equipment each item is (the fusion's
+// P&ID links), and places the items the 3D model has a part for. Here the merged items are tagged on the models and the rest are listed,
+// to be placed by a click on the model or set aside as not modelled; each choice is saved.
+const PID = { panel: null, tags: [], marks: [], merge: null };
+const fillBox = (el, ...kids) => el.replaceChildren(...kids.flat().filter((k) => k !== null && k !== undefined && k !== false));
+function pidClear() {
+  const S = R.S;
+  for (const t of PID.tags) { t.el.remove(); if (S) S.tags.splice(S.tags.indexOf(t), 1); }
+  for (const m of PID.marks) { R.world.remove(m); m.geometry.dispose(); m.material.dispose(); }
+  PID.tags = []; PID.marks = [];
+  if (S) { S.placing = null; R.r.domElement.classList.remove("s3-place"); }
+}
+function pidRoot(frame, txId) {
+  const want = frame && frame.startsWith("equipment:") ? frame.slice(10) : txId;
+  return R.S?.picks.find((k) => k.userData.item?.open === want)?.userData.root || null;
+}
+function pidWorld(it, txId) {
+  const a = it.anchor; if (!a) return null;
+  if (it.frame === "site") return new THREE.Vector3(a.x, a.y, a.z);
+  const root = pidRoot(it.frame, txId); if (!root) return null;
+  const b = new THREE.Box3().setFromObject(root), sz = b.getSize(new THREE.Vector3());
+  return new THREE.Vector3(b.min.x + a.x * sz.x, b.min.y + a.y * sz.y, b.min.z + a.z * sz.z);
+}
+function pidDraw(m) {
+  pidClear();
+  const S = R.S; if (!S) return;
+  for (const it of m.items) {
+    const p = it.status === "not_modelled" ? null : pidWorld(it, m.transformer_id);
+    if (!p) continue;
+    const cls = it.status === "placed" ? "placed" : it.status === "merged" ? "" : "open";
+    const el = S.tag(`${it.tag}${it.description ? `: ${it.description}` : ""}`, null, p.clone().add(new THREE.Vector3(0, 0.6, 0)), { pri: 6, cls: `pid ${cls}` });
+    PID.tags.push(S.tags[S.tags.length - 1]);
+    void el;
+    const mk = new THREE.Mesh(new THREE.SphereGeometry(0.22, 12, 10), new THREE.MeshBasicMaterial({ color: it.status === "placed" ? 0x6a5cf0 : 0x2e9c6a, depthTest: false }));
+    mk.position.copy(p); mk.renderOrder = 10; R.world.add(mk); PID.marks.push(mk);
+  }
+}
+function pidFocus(m) {   // swing the camera round to the merged model
+  const root = pidRoot(null, m.transformer_id) || pidRoot(m.items.find((i) => i.frame?.startsWith("equipment:"))?.frame, null);
+  if (!root) return;
+  const b = new THREE.Box3().setFromObject(root), c = b.getCenter(new THREE.Vector3()), r = b.getSize(new THREE.Vector3()).length();
+  R.controls.target.copy(c); R.camera.position.set(c.x + r * 0.9, c.y + r * 0.55, c.z + r * 1.3); R.controls.update();
+}
+async function pidPanel(site) {
+  const stage = R.r.domElement.parentElement;
+  PID.panel?.remove();
+  const box = h("div", { class: "s3-pid" }, h("p", { class: "muted small" }, "Reading the P&IDs filed for this site."));
+  PID.panel = box; stage.append(box);
+  const close = h("button", { class: "btn small", type: "button", onclick: () => { pidClear(); box.remove(); PID.panel = null; } }, "Close");
+  let list;
+  try { list = (await api(`/api/pid/for/${encodeURIComponent(site)}`)).pids; } catch (e) { fillBox(box, h("p", {}, e.status === 409 ? e.message : "The P&IDs could not be read."), close); return; }
+  fillBox(box, h("b", {}, "Merge a P&ID"), h("p", { class: "a3-small" }, "P&IDs are kept as DEXPI (Proteus XML) exports from Smart P&ID on the landing volume. Merging reads one and places each item on the 3D model where the register says what it is."),
+    ...list.map((d) => h("div", { class: "s3-pid-it" }, h("div", {}, h("b", {}, d.title), h("span", { class: "a3-small" }, `${d.document_number} revision ${d.revision}`)),
+      d.last_merge ? h("span", { class: "a3-small" }, `Last merged: ${d.last_merge.merged_items} placed, ${d.last_merge.unmerged_items} open`) : null,
+      h("div", { class: "row" }, h("button", { class: "btn small primary", type: "button", onclick: () => pidRun(box, close, site, d) }, d.last_merge ? "Merge again" : "Load and merge"),
+        d.last_merge ? h("button", { class: "btn small", type: "button", onclick: async () => pidShow(box, close, site, await api(`/api/pid/merge/${d.last_merge.merge_id}`)) }, "Open the last merge") : null,
+        h("a", { class: "btn small", href: `/api/file?path=${encodeURIComponent(d.dexpi_file)}`, target: "_blank" }, "DEXPI")))), h("div", { class: "row" }, close));
+}
+async function pidRun(box, close, site, d) {
+  fillBox(box, h("p", { class: "muted small" }, `Loading ${d.document_number} from the volume and merging it.`));
+  try {
+    const m = await post("/api/pid/merge", { document_number: d.document_number, revision: d.revision, equipment_id: d.document_number.endsWith("-FIRE") ? site : d.document_number.replace("DN-PID-", ""),
+      scene: `${R.S?.d?.kind}/${site}` });
+    pidShow(box, close, site, m);
+  } catch (e) { fillBox(box, h("p", {}, `The merge did not run: ${e.message}`), close); }
+}
+function pidShow(box, close, site, m) {
+  PID.merge = m;
+  pidDraw(m); pidFocus(m);
+  const done = m.items.filter((i) => ["merged", "placed"].includes(i.status)), open = m.items.filter((i) => i.status === "open"), aside = m.items.filter((i) => i.status === "not_modelled");
+  const save = async (it, body) => { const r = await post(`/api/pid/merge/${m.merge_id}/item`, { tag: it.tag, ...body }); pidShow(box, close, site, { ...r, transformer_id: m.transformer_id, document: m.document }); };
+  const place = (it) => {
+    const S = R.S; if (!S) return;
+    R.r.domElement.classList.add("s3-place");
+    toast(`Click on the model where ${it.tag} sits.`);
+    S.placing = (e) => {
+      const el = R.r.domElement, b = el.getBoundingClientRect(), ray = new THREE.Raycaster();
+      ray.setFromCamera(new THREE.Vector2(((e.clientX - b.left) / b.width) * 2 - 1, -((e.clientY - b.top) / b.height) * 2 + 1), R.camera);
+      const root = pidRoot(null, m.transformer_id);
+      const hit = root ? ray.intersectObject(root, true)[0] : ray.intersectObjects(R.world.children, true).find((x) => x.object.visible);
+      S.placing = null; el.classList.remove("s3-place");
+      if (!hit) { toast("That click missed the model. Choose Place again and click on the model itself."); return; }
+      if (root) {
+        const bb = new THREE.Box3().setFromObject(root), sz = bb.getSize(new THREE.Vector3()), p = hit.point;
+        save(it, { status: "placed", frame: "model", anchor: { x: (p.x - bb.min.x) / sz.x, y: (p.y - bb.min.y) / sz.y, z: (p.z - bb.min.z) / sz.z } });
+      } else save(it, { status: "placed", frame: "site", anchor: { x: hit.point.x, y: hit.point.y, z: hit.point.z } });
+    };
+  };
+  const row = (it, acts) => h("div", { class: "s3-pid-it" }, h("b", {}, it.tag), it.description ? ` ${it.description}` : "",
+    it.equipment_id ? h("a", { href: "#", class: "a3-small", onclick: (e) => { e.preventDefault(); open360(it.equipment_id); } }, `register: ${it.equipment_id}`) : null,
+    it.reason ? h("span", { class: "a3-small" }, it.reason) : null, acts ? h("div", { class: "row" }, acts) : null);
+  fillBox(box, h("b", {}, m.document?.title || m.document_number), h("p", { class: "a3-small" }, `${done.length} of ${m.items.length} items are on the model; ${open.length} need a hand.`),
+    open.length ? h("h4", {}, `Could not merge (${open.length})`) : null,
+    ...open.map((it) => row(it, [h("button", { class: "btn small primary", type: "button", onclick: () => place(it) }, "Place on the model"),
+      h("button", { class: "btn small", type: "button", onclick: () => save(it, { status: "not_modelled", note: "Not on the 3D model; kept on the P&ID only." }) }, "Not modelled")])),
+    h("h4", {}, `Merged (${done.length})`), ...done.map((it) => row(it, it.status === "placed" ? [h("button", { class: "btn small", type: "button", onclick: () => save(it, { status: "open" }) }, "Undo")] : null)),
+    aside.length ? h("h4", {}, `Set aside (${aside.length})`) : null, ...aside.map((it) => row(it, [h("button", { class: "btn small", type: "button", onclick: () => save(it, { status: "open" }) }, "Reopen")])),
+    h("div", { class: "row", style: "margin-top:8px" }, h("button", { class: "btn small", type: "button", onclick: () => pidPanel(site) }, "Other P&IDs"), close));
 }
 
 function siteList(side, d, kind, id) {

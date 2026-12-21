@@ -227,8 +227,8 @@ FROM hit GROUP BY asset_class, asset_class_label, feeder_id"""
 
 AREA_DS_SQL = """-- Distribution substations inside the area (PostGIS on Lakebase)
 WITH area AS (SELECT {area} AS g)
-SELECT d.ds_id, d.feeder_id, d.ds_type, d.kva, d.customers, d.status
-FROM gld_ds_state d JOIN area a ON ST_Covers(a.g, ST_SetSRID(ST_MakePoint(d.lon, d.lat), 4326)::geography)
+SELECT d.ds_id, d.feeder_id, d.ds_type, l.label AS ds_type_label, d.kva, d.customers, d.status
+FROM gld_ds_state d LEFT JOIN ref_label l ON l.domain = 'ds_type' AND l.code = d.ds_type JOIN area a ON ST_Covers(a.g, ST_SetSRID(ST_MakePoint(d.lon, d.lat), 4326)::geography)
 ORDER BY d.customers DESC LIMIT 200"""
 
 
@@ -358,8 +358,9 @@ def network(stop):
             r["tripped"], r["spur_outage"] = bool(o.get("tripped")), bool(o) and not o.get("tripped")
         return dict(rows=rows)
     if stop == "distribution_lv":
-        rows = pq("""SELECT * FROM gld_ds_state ORDER BY CASE status WHEN 'red' THEN 0 WHEN 'amber' THEN 1 ELSE 2 END,
-                     greatest(est_peak_utilisation, est_midday_reverse_flow) DESC LIMIT 200""", ttl=900)
+        rows = pq("""SELECT d.*, l.label AS ds_type_label FROM gld_ds_state d LEFT JOIN ref_label l ON l.domain = 'ds_type' AND l.code = d.ds_type
+                     ORDER BY CASE d.status WHEN 'red' THEN 0 WHEN 'amber' THEN 1 ELSE 2 END,
+                     greatest(d.est_peak_utilisation, d.est_midday_reverse_flow) DESC LIMIT 200""", ttl=900)
         summary = pq("SELECT status, count(*) n FROM gld_ds_state GROUP BY status", ttl=900)
         return dict(rows=rows, summary=summary)
     if stop == "customers_der":
@@ -438,6 +439,11 @@ def related_assets(aid):
     S215001), so work on either shows on both."""
     if len(aid) > 1 and aid[0] in "PS" and aid[1:].isdigit():
         return [aid, ("S" if aid[0] == "P" else "P") + aid[1:]]
+    if (aid.startswith("ZS-") or aid.startswith("TS-")) and "-TX" in aid and aid.split("-TX")[-1].isdigit():
+        try:   # a transformer and its components (tap changer, bushings, fans, relays): the work on them is the transformer's work
+            return [aid] + [r["equipment_id"] for r in pq("SELECT equipment_id FROM gld_eng_equipment WHERE parent_id = %(a)s", {"a": aid}, ttl=3600)]
+        except Exception:  # noqa: BLE001 - a deployment without the engineering register
+            return [aid]
     return [aid]
 
 
@@ -457,15 +463,29 @@ def asset(aid):
         if not t:
             return None
         t = t[0]
-        return dict(kind="asset", record=dict(asset_id=aid, name=t["name"], asset_class="zone_transformer", asset_class_label="Zone substation transformer",
-                                              feeder_id=None, zs_id=t["zs_id"], install_year=t["year_built"], material=t["manufacturer"], rating=t["rating_mva"],
-                                              rating_unit="MVA", open_defects=0, customers_downstream=None),
-                    defects=[], orders=[], vegetation=None, fault_probability=None, outages=[],
+        rec = dict(asset_id=aid, name=t["name"], asset_class="zone_transformer", asset_class_label="Zone substation transformer",
+                   feeder_id=None, zs_id=t["zs_id"], install_year=t["year_built"], material=t["manufacturer"], rating=t["rating_mva"],
+                   rating_unit="MVA", open_defects=0, customers_downstream=None, material_label=t["manufacturer"])
+        # its work orders (the transformer's and its components'), and its jobs, field reports, photos and the situations naming it
+        orders = pq("""SELECT w.order_id, w.asset_id, w.order_type_label, w.description, w.created_date, w.completed_date, w.cost_aud,
+                              coalesce(l.label, CASE w.status WHEN 'TECO' THEN 'Complete' WHEN 'REL' THEN 'Released, work under way' END, w.status) AS status_label
+                       FROM gld_work_order w LEFT JOIN ref_label l ON l.domain = 'order_status' AND l.code = w.status
+                       WHERE w.asset_id = ANY(%(ids)s) ORDER BY w.created_date DESC LIMIT 12""", {"ids": related_assets(aid)}, ttl=300)
+        return dict(kind="asset", record=rec, defects=[], orders=orders, vegetation=None, fault_probability=None, outages=[],
                     systems=[("Twin", aid), ("Asset register (SAP equipment)", t.get("sap_equnr")), ("Historian element", aid),
-                             ("Connectivity model (CIM mRID)", aid), ("Health", f"{t['status']}: H2 {t['h2_now']} ppm, up {t['h2_rise_90d']} in 90 days")])
+                             ("Connectivity model (CIM mRID)", aid), ("Health", f"{t['status']}: H2 {t['h2_now']} ppm, up {t['h2_rise_90d']} in 90 days")],
+                    **asset_story(aid, rec))
     if not a:
         return _circuit(aid)
-    a = a[0]
+    a = dict(a[0])
+    # the material or type in words: a distribution substation's type and a pole's material from ref_label; a zone or transmission
+    # substation holds its region code in that field, which is no material, so it is left out; anything else is already in words
+    dom = {"distribution_substation": "ds_type", "pole": "pole_material"}.get(a["asset_class"])
+    if dom:
+        lab = pq("SELECT label FROM ref_label WHERE domain = %(d)s AND code = %(c)s", {"d": dom, "c": a.get("material")}, ttl=3600)
+        a["material_label"] = lab[0]["label"] if lab else None
+    else:
+        a["material_label"] = None if a["asset_class"] in ("zone_substation", "transmission_substation") else a.get("material")
     site = pq("SELECT * FROM gld_transmission_substation WHERE ts_id = %(a)s", {"a": aid}, ttl=300) if a["asset_class"] == "transmission_substation" else []
     txs = pq("SELECT * FROM gld_transmission_transformer_state WHERE transformer_id = %(a)s", {"a": aid}, ttl=300) \
         if a["asset_class"] == "transmission_transformer" else []

@@ -4,7 +4,7 @@ import { api, post, h, card, tile, table, n0, ago, toast, loading, modal } from 
 import { openAsset } from "./screens.js";
 import { crewDrawer } from "./rm.js";
 
-const TABS = [["review", "Review queue"], ["photos", "Asset photos"], ["search", "Search"]];
+const TABS = [["review", "Review queue"], ["photos", "Asset photos"], ["fusion", "Data fusion"], ["search", "Search"]];
 const enc = encodeURIComponent;
 let PHOTO_VIEW = "tiles";   // the Asset photos tab shows tiles or a list
 const yesNo = (v) => (v === true ? "Yes" : v === false ? "No" : "Could not tell");
@@ -13,11 +13,12 @@ export async function assetManagement(tab = "review") {
   const view = document.querySelector("#view");
   view.innerHTML = "";
   view.append(h("div", { class: "screen-h" }, h("h1", {}, "Asset management"),
-    h("span", { class: "q" }, "Field photographs checked by AI and confirmed by a reviewer, and every asset searchable across its systems.")),
+    h("span", { class: "q" }, "Field photographs checked by AI and confirmed by a reviewer, the engineering records fused onto every asset, and every asset searchable across its systems.")),
     h("div", { class: "tabs" }, TABS.map(([k, l]) => h("a", { href: `#/assets/${k}`, class: k === tab ? "on" : "" }, l))));
   const body = h("div", { class: "tabbody" }, loading("Reading the asset records"));
   view.append(body);
-  await ({ review: reviewTab, photos: photosTab, search: searchTab }[tab] || reviewTab)(body);
+  const fusion = (b) => import("./fusion.js").then((m) => m.fusionTab(b));   // the engineering records' fusion review (fusion.js)
+  await ({ review: reviewTab, photos: photosTab, fusion, search: searchTab }[tab] || reviewTab)(body);
 }
 
 // ---------------------------------------------------------------- search

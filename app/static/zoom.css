@@ -1,0 +1,135 @@
+/* The zoom out (zoom.js): a map that runs from a site to the national grid, with the level ladder on the right, the caption and legend at
+   the bottom left, and the supply path glowing with current flowing along it. The map is greyscale like the 3D view's scenery; the
+   network carries the colour. */
+.zm-screen { height: calc(100vh - 186px); min-height: 560px; border-radius: 12px; overflow: hidden; border: 1px solid var(--line); position: relative; }   /* fits the view: no page scroll */
+.zm { position: absolute; inset: 0; font-family: var(--font); color: var(--ink); background: #e9ebee; }
+.zm-map { position: absolute; inset: 0; background: #e9ebee; }
+.zm .leaflet-tile-pane { filter: grayscale(1) contrast(.9) brightness(1.07); }
+.zm.vegetation .leaflet-tile-pane { filter: grayscale(1) contrast(.86) brightness(1.02); }
+.zm .leaflet-container { font-family: var(--font); }
+
+/* the title and the network or vegetation switch */
+.zm-top { position: absolute; top: 12px; left: 12px; z-index: 1000; display: flex; gap: 8px; align-items: center; pointer-events: none; }
+.zm-top > * { pointer-events: auto; }
+.zm-title { background: rgba(255, 255, 255, .96); border: 1px solid var(--line); border-radius: 10px; padding: 7px 12px; box-shadow: 0 6px 18px rgba(16, 24, 34, .12);
+  display: flex; flex-direction: column; line-height: 1.25; max-width: 380px; }
+.zm-title b { font: 700 15px var(--display); }
+.zm-kind { font-size: 10.5px; text-transform: uppercase; letter-spacing: .07em; color: var(--pet); font-weight: 700; }
+.zm-seg { display: flex; background: rgba(255, 255, 255, .96); border: 1px solid var(--line); border-radius: 9px; padding: 3px; box-shadow: 0 6px 18px rgba(16, 24, 34, .1); }
+.zm-seg button { border: 0; background: none; padding: 6px 12px; border-radius: 7px; font-weight: 600; font-size: 12px; color: var(--mute); cursor: pointer; }
+.zm-seg button.on { background: var(--ink); color: #fff; }
+.zm-acts { position: absolute; top: 12px; right: 12px; z-index: 1000; display: flex; gap: 6px; }
+.zm-acts .btn { box-shadow: 0 6px 18px rgba(16, 24, 34, .14); }
+
+/* the level ladder: where the view is, from the site up to the national grid */
+.zm-ladder { position: absolute; right: 12px; top: 50%; transform: translateY(-50%); z-index: 1000; background: rgba(255, 255, 255, .95);
+  border: 1px solid var(--line); border-radius: 12px; padding: 10px 10px 8px; box-shadow: 0 8px 22px rgba(16, 24, 34, .14); display: flex; flex-direction: column; gap: 1px; }
+.zm-ladder-h { font-size: 10px; text-transform: uppercase; letter-spacing: .08em; color: var(--mute); font-weight: 700; margin: 0 0 6px 4px; }
+.zm-step { display: flex; align-items: center; gap: 9px; border: 0; background: none; padding: 5px 10px 5px 4px; border-radius: 8px; cursor: pointer; text-align: left;
+  font: 600 12.5px var(--font); color: var(--mute); position: relative; }
+.zm-step i { width: 11px; height: 11px; border-radius: 50%; border: 2px solid #b8c3cf; background: #fff; flex: none; position: relative; z-index: 1; }
+.zm-step + .zm-step::before { content: ""; position: absolute; left: 9px; top: -6px; height: 12px; width: 2px; background: #d2d9e2; }
+.zm-step:hover { background: var(--panel2); color: var(--ink); }
+.zm-step.below { color: #8b98a6; }
+.zm-step.below i { border-color: var(--accent); background: var(--accent); }
+.zm-step.on { color: var(--ink); background: #e8f1fb; }
+.zm-step.on i { border-color: var(--accent); background: #fff; box-shadow: 0 0 0 4px rgba(47, 125, 196, .22); }
+
+/* the caption and legend of the level in view */
+.zm-card { position: absolute; left: 12px; bottom: 24px; z-index: 1000; width: min(440px, calc(100% - 260px)); background: rgba(255, 255, 255, .97);
+  border: 1px solid var(--line); border-radius: 12px; padding: 11px 14px 12px; box-shadow: 0 8px 22px rgba(16, 24, 34, .14); }
+.zm-card-h { display: flex; align-items: baseline; gap: 10px; }
+.zm-lv { font: 700 15px var(--display); }
+.zm-of { font-size: 11px; color: var(--mute); }
+.zm-cap { margin: 5px 0 9px; font-size: 12.5px; line-height: 1.5; }
+.zm-legend-h { font-size: 10px; text-transform: uppercase; letter-spacing: .07em; color: var(--mute); font-weight: 700; margin-bottom: 4px; }
+.zm-kv, .zm-fuels, .zm-ramp { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 11.5px; color: #3d4b58; }
+.zm-kv span, .zm-fuels span, .zm-ramp span { display: inline-flex; align-items: center; gap: 5px; }
+.zm-kv svg { flex: none; }
+.zm-fuels { margin-top: 6px; }
+.zm-fuels .zm-glyph { fill: #39424b; }
+.zm-ramp i { width: 16px; height: 11px; border-radius: 3px; border: 1px solid rgba(0, 0, 0, .12); }
+.zm-note { margin: 7px 0 0; font-size: 11px; color: var(--mute); line-height: 1.45; }
+
+/* transient hint (scroll in to go back) and the first load */
+.zm-hint { position: absolute; left: 50%; bottom: 26px; transform: translate(-50%, 8px); z-index: 1001; background: var(--ink); color: #fff; font-size: 12.5px; font-weight: 600;
+  padding: 7px 14px; border-radius: 99px; opacity: 0; transition: opacity .2s, transform .2s; pointer-events: none; }
+.zm-hint.on { opacity: .95; transform: translate(-50%, 0); }
+.zm-wait { position: absolute; inset: 0; z-index: 1002; display: grid; place-content: center; gap: 12px; justify-items: center; color: var(--ink); font-weight: 600;
+  background: rgba(233, 235, 238, .82); }
+.zm-spin { width: 30px; height: 30px; border-radius: 50%; border: 3px solid #c9d3de; border-top-color: var(--accent); animation: zm-spin 0.9s linear infinite; }
+@keyframes zm-spin { to { transform: rotate(360deg); } }
+
+/* labels on the map: dark text with a white halo, never coloured */
+.zm-lbl, .zm-region, .zm-ours, .zm-ic, .zm-me-lbl { white-space: nowrap; pointer-events: none; }
+.zm-lbl { font: 600 11px var(--font); color: #24303b; text-shadow: 0 0 3px #fff, 0 0 3px #fff, 0 0 2px #fff; transform: translate(8px, -14px); }
+.zm-lbl.ours { color: #0d3a6e; }
+.zm-lbl.ts { font-weight: 700; }
+.zm-lbl.bsp { color: #0c5a66; font-weight: 700; transform: translate(10px, -16px); }
+.zm-lbl.gen { color: #4a4f55; font-weight: 500; font-style: italic; transform: translate(9px, 2px); }
+.zm-lbl.hl { color: #000; font-weight: 800; }
+.zm-region { font: 700 13px var(--display); color: #33404c; text-align: center; transform: translate(-50%, -50%); text-shadow: 0 0 4px #fff, 0 0 4px #fff; display: flex; flex-direction: column; }
+.zm-region.small { font: 600 10.5px var(--font); color: #56626e; }
+.zm-region small { font: 500 10.5px var(--font); color: var(--mute); }
+.zm-ours { font: 600 11px var(--font); color: #0c5a66; transform: translate(-50%, -50%); text-align: center; display: flex; flex-direction: column; text-shadow: 0 0 3px #fff, 0 0 3px #fff; }
+.zm-ours b { font: 700 12.5px var(--display); }
+.zm-ic { transform: translate(-50%, -50%); background: rgba(255, 255, 255, .95); border: 1.5px solid #2b2b2b; border-radius: 8px; padding: 2px 7px; font-size: 10.5px; color: #3a4652;
+  display: flex; flex-direction: column; align-items: center; line-height: 1.25; box-shadow: 0 3px 8px rgba(0, 0, 0, .14); }
+.zm-ic b { font-size: 11px; color: #111; }
+.zm-ic.future { border-style: dashed; color: var(--mute); }
+
+/* nodes: power stations by shape, the bulk supply points, the asset itself */
+.zm-gen { display: grid; place-items: center; }
+.zm-gen .zm-glyph { fill: #39424b; stroke: #fff; stroke-width: 1.2; overflow: visible; }
+.zm-gen.future .zm-glyph { fill: #fff; stroke: #39424b; stroke-dasharray: 2 1.5; }
+.zm-bsp { display: grid; place-items: center; }
+.zm-bsp i { width: 12px; height: 12px; background: #0c5a66; border: 2px solid #fff; border-radius: 3px; box-shadow: 0 0 0 1px #0c5a66; }
+.zm-bsp.hl i { width: 14px; height: 14px; box-shadow: 0 0 0 3px rgba(12, 90, 102, .35); }
+.zm-me { position: relative; }
+.zm-me i { position: absolute; inset: 0; border-radius: 50%; border: 3px solid #ffb000; }
+.zm-me i:nth-child(2) { animation: zm-ping 1.8s ease-out infinite; }
+@keyframes zm-ping { from { transform: scale(.6); opacity: 1; } to { transform: scale(2.4); opacity: 0; } }
+.zm-me-lbl { transform: translate(18px, -26px); font: 500 11px var(--font); color: #3b3020; display: flex; flex-direction: column;
+  background: rgba(255, 246, 223, .96); border: 1px solid #f1c565; border-radius: 7px; padding: 3px 8px; box-shadow: 0 4px 10px rgba(0, 0, 0, .12); }
+.zm-me-lbl b { font: 700 12px var(--display); color: #1c1608; }
+
+/* the supply path: current flowing towards the asset */
+.zm-flow { animation: zm-flow 1.1s linear infinite; }
+@keyframes zm-flow { to { stroke-dashoffset: -18; } }
+.zm-glow { filter: blur(3px); }
+@media (prefers-reduced-motion: reduce) { .zm-flow, .zm-me i:nth-child(2), .zm-spin { animation: none; } }
+
+/* tooltips and pop-ups */
+.leaflet-tooltip.zm-tip { background: #1f2b36; color: #f3f6f9; border: 0; border-radius: 7px; font: 500 12px var(--font); padding: 5px 9px; box-shadow: 0 4px 12px rgba(0, 0, 0, .2); }
+.leaflet-tooltip.zm-tip::before { display: none; }
+.zm-popup .leaflet-popup-content-wrapper { border-radius: 11px; box-shadow: 0 10px 26px rgba(16, 24, 34, .2); }
+.zm-popup .leaflet-popup-content { margin: 11px 13px; font: 400 12.5px/1.45 var(--font); color: var(--ink); }
+.zm-pop b { font: 700 14px var(--display); display: block; }
+.zm-pop-sub { color: var(--mute); font-size: 12px; margin-bottom: 6px; }
+.zm-pop dl { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; margin: 6px 0; font-size: 12px; }
+.zm-pop dt { color: var(--mute); }
+.zm-pop dd { margin: 0; }
+.zm-pop-note { font-size: 11.5px; color: #55626f; margin: 6px 0 0; }
+.zm-pop-acts { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
+
+/* the 3D and LiDAR views, handing over: the zoom out fades in over them */
+.zm-over { position: absolute; inset: 0; z-index: 9; opacity: 0; transition: opacity .55s ease; }
+.zm-over.on { opacity: 1; }
+.s3-zoom-hint, .ld-zoom-hint { position: absolute; left: 50%; bottom: 18px; transform: translate(-50%, 8px); z-index: 8; background: rgba(28, 43, 58, .92); color: #fff; font-size: 12.5px;
+  font-weight: 600; padding: 7px 14px; border-radius: 99px; opacity: 0; transition: opacity .2s, transform .2s; pointer-events: none; }
+.s3-zoom-hint.on, .ld-zoom-hint.on { opacity: 1; transform: translate(-50%, 0); }
+
+/* haze (fog.js): the hand-over between the 3D views and the map */
+.fog-layer { position: absolute; inset: 0; pointer-events: none; visibility: hidden; opacity: 0; }   /* one even colour: no thinner middle */
+.fog-layer.fixed { position: fixed; inset: auto; }
+.fog-note { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); display: flex; align-items: center; gap: 9px; white-space: nowrap;
+  font: 600 13px var(--font); letter-spacing: .01em; color: rgba(40, 37, 33, .78); opacity: 0; animation: fogNote .5s ease 1.2s forwards; }
+.fog-dots { width: 22px; height: 6px; background: radial-gradient(circle, currentColor 2px, transparent 2.5px) 0 0 / 8px 6px repeat-x; animation: fogDots 1.2s ease-in-out infinite; }
+@keyframes fogNote { to { opacity: 1; } }
+@keyframes fogDots { 50% { opacity: .3; } }
+body.fog-on .ls-veil { opacity: 0 !important; pointer-events: none !important; }
+/* the zoom out's own controls come in as its haze clears */
+.zm .zm-top, .zm .zm-ladder, .zm .zm-card, .zm .zm-acts { transition: opacity .45s ease; }
+.zm.hazed .zm-top, .zm.hazed .zm-ladder, .zm.hazed .zm-card, .zm.hazed .zm-acts { opacity: 0; }
+/* the 3D view's labels fade with its fog */
+.s3-stage .s3-tag:not(.hid), .s3-stage .s3-bubble { opacity: calc(1 - var(--fog, 0)); }   /* (a hidden label stays hidden) */

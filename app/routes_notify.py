@@ -4,6 +4,7 @@ Candidates are the planned outages of the released works plans, live faults and 
 notice. A notice is drafted by AI for the channels the planner chose and goes to customers only when the planner releases it (sent now, or
 scheduled for its notice date). Errors are ValueError, which main.py returns as HTTP 400 with the reason in "detail".
 """
+import core
 from fastapi import APIRouter, Request
 
 import notify as N
@@ -12,7 +13,7 @@ router = APIRouter()
 
 
 def _actor(req: Request):
-    return req.headers.get("x-forwarded-email") or req.headers.get("x-forwarded-preferred-username") or "presenter"
+    return core.who(req, "presenter")
 
 
 @router.get("/api/notify/overview")
